@@ -33,7 +33,7 @@ def likes_url(raw):
 
 
 def log(line):
-    state["log"] = state["log"][-199:] + [line.rstrip()]
+    state["log"] = state["log"][-199:] + [f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line.rstrip()}"]
 
 
 def config():

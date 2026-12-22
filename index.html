@@ -150,7 +150,7 @@ function play(t) {
   current = t.file;
   const at = shown.findIndex(x => x.file === t.file);
   if (at >= 0 && Math.floor(at / $("size").value) + 1 !== page) { page = Math.floor(at / $("size").value) + 1; draw(); }
-  $("player").src = src(t.file); $("player").play();
+  $("player").src = src(t.file); $("player").play().catch(() => {});
   $("now").textContent = `${t.title} by ${t.artist}`;
   if (navigator.mediaSession) navigator.mediaSession.metadata = new MediaMetadata({title: t.title, artist: t.artist, artwork: t.art ? [{src: src(t.art)}] : []});
   mark();

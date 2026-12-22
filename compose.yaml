@@ -5,6 +5,7 @@ services:
     user: "1000:1000"
     ports: ["100.91.189.109:3205:8000"]
     environment:
+      TZ: Asia/Bangkok
       SC_TOKEN: ${SC_TOKEN:-}
     volumes:
       - ./data:/data
