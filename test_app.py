@@ -67,4 +67,7 @@ assert (app.MUSIC / "bob" / "a [1].info.json").exists()
 assert c.get("/music/bob%2Fa%20%5B1%5D.m4a").status_code == 200
 assert c.get("/music/bob/a%20%5B1%5D.info.json").status_code == 404
 assert c.get("/icon.svg").status_code == 200
+app.state["running"], app.state["checked"] = True, {url + "/likes": 9e9}
+assert c.post("/api/settings", json=good).status_code == 200
+assert app.restart.is_set() and app.state["checked"] == {}
 print("ok")

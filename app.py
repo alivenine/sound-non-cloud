@@ -18,6 +18,7 @@ AUTH = ["--username", "oauth", "--password", TOKEN] if TOKEN else []
 app = Flask(__name__, static_folder=None)
 state = {"running": False, "log": [], "last": 0, "checked": {}, "done": 0, "total": 0, "result": ""}
 lock = threading.Lock()
+restart, current = threading.Event(), None  # set when settings change mid-check
 
 
 def load(path, default):
@@ -89,6 +90,7 @@ def flat(url):
 
 
 def download(urls, c, folder, extra=()):
+    global current
     (DATA / "batch.txt").write_text("\n".join(urls))
     p = subprocess.Popen(
         ["yt-dlp", *extra, *format_args(c), "-i", "--newline", "--no-progress",
@@ -100,6 +102,9 @@ def download(urls, c, folder, extra=()):
          "-o", str(MUSIC / folder / "%(uploader).80B - %(title).120B [%(id)s].%(ext)s"),
          "-a", str(DATA / "batch.txt")],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    current = p
+    if restart.is_set():
+        p.terminate()
     for line in p.stdout:
         log(line)
         if line.startswith(("[soundcloud] Extracting URL", "[youtube] Extracting URL")):
@@ -213,6 +218,7 @@ def sync(only=None):
     """Check all links, or only the URLs that are due."""
     if not lock.acquire(blocking=False):
         return
+    restart.clear()
     state.update(running=True, log=[], done=0, total=0, result="")
     todo = []
     try:
@@ -268,7 +274,11 @@ def sync(only=None):
                 for e in new:
                     folders.setdefault(homes.get(str(e["id"]), "Other"), []).append(e["url"])
                 for folder, urls in folders.items():
+                    if restart.is_set():
+                        return log("Settings changed, starting again.")
                     download(urls, opts, folder, AUTH + args)
+            if restart.is_set():
+                return log("Settings changed, starting again.")
             skipped = load(SKIPPED, {})
             for line in seen.read_text().splitlines() if seen.exists() else []:
                 key, _, secs = line.partition(" ")
@@ -288,7 +298,8 @@ def sync(only=None):
         log(f"Error: {e}")
     finally:
         now = time.time()
-        state["checked"] = {**state["checked"], **{x["url"]: now for x in todo}}
+        if not restart.is_set():  # an interrupted check is still due
+            state["checked"] = {**state["checked"], **{x["url"]: now for x in todo}}
         state.update(running=False, last=now)
         lock.release()
 
@@ -437,8 +448,6 @@ def clean_link(item):
 @app.post("/api/settings")
 def settings():
     body = request.get_json()
-    if state["running"]:
-        return {"error": "Wait for the current check to finish."}, 409
     try:
         links = list({x["url"]: x for x in map(clean_link, body.get("links") or [])}.values())
     except ValueError as e:
@@ -450,6 +459,10 @@ def settings():
         return {"error": "Notification link must start with https://"}, 400
     LIKES.write_text(json.dumps(likes_by_account()))  # convert the old format before links change
     CONFIG.write_text(json.dumps({"links": links, "notify": hook}))
+    state["checked"] = {}
+    restart.set()  # a running check stops and the scheduler starts it over
+    if current and current.poll() is None:
+        current.terminate()
     start_sync()
     return {}
 
