@@ -37,7 +37,7 @@ form label.check{display:flex;gap:.5rem;font-weight:400}
 details>summary{cursor:pointer;margin-top:.5rem}
 pre{max-height:12rem;overflow:auto;font-size:.75rem;white-space:pre-wrap}
 #q{flex:1 1 16rem}#group{width:14rem;max-width:100%;text-overflow:ellipsis}
-#found{list-style:none;padding:0}#found li{display:flex;gap:.75rem;align-items:center;justify-content:space-between;margin:.5rem 0}
+#found,#badlist{list-style:none;padding:0;max-height:20rem;overflow:auto}#badlist small{display:block;color:var(--soft)}#found li,#badlist li{display:flex;gap:.75rem;align-items:center;justify-content:space-between;margin:.5rem 0}
 [aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 #wall{list-style:none;padding:0;display:grid;gap:1.25rem 1rem;grid-template-columns:repeat(auto-fill,minmax(10rem,1fr))}
 .cover{display:block;width:100%;aspect-ratio:1;padding:0;border:0;overflow:hidden;position:relative;background:var(--line)}
@@ -101,7 +101,8 @@ audio{width:100%;max-width:70rem;display:block;margin:auto}
       </details>
     </template>
   </details>
-  <details><summary>Find a lost song on YouTube</summary>
+  <details id="bad" hidden><summary></summary><ul id="badlist"></ul></details>
+  <details id="finder"><summary>Find a lost song on YouTube</summary>
     <form id="find"><label>Title and artist, or the old SoundCloud link<input name="q" required></label><button>Search</button></form>
     <ul id="found"></ul>
   </details>
@@ -224,6 +225,17 @@ async function load() {
   const picked = $("group").value;
   $("group").replaceChildren(el("option", {value: "", textContent: "Everything"}), ...groups.map((g, i) => el("option", {value: i, textContent: g.name})));
   $("group").value = picked;
+  const bad = await (await fetch("/api/failed")).json();
+  $("bad").hidden = !bad.length;
+  $("bad").firstElementChild.textContent = `Couldn't save (${bad.length})`;
+  $("badlist").replaceChildren(...bad.map(t => el("li", {},
+    el("div", {}, el("a", {href: t.url.startsWith("https://") ? t.url : "#", target: "_blank", rel: "noreferrer",
+                           textContent: t.url.replace("https://soundcloud.com/", "")}),
+                  el("small", {textContent: t.reason})),
+    el("button", {textContent: "Find on YouTube", onclick: () => {
+      $("finder").open = true; $("find").elements.q.value = t.url;
+      $("find").requestSubmit(); $("finder").scrollIntoView();
+    }}))));
   const gone = tracks.filter(t => t.gone).length;
   $("only").textContent = `No longer on my account (${gone})`;
   render();

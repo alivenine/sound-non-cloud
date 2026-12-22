@@ -70,4 +70,16 @@ assert c.get("/icon.svg").status_code == 200
 app.state["running"], app.state["checked"] = True, {url + "/likes": 9e9}
 assert c.post("/api/settings", json=good).status_code == 200
 assert app.restart.is_set() and app.state["checked"] == {}
+class Fake:
+    def __init__(self, *a, **k):
+        self.stdout = ["[soundcloud] Extracting URL: https://soundcloud.com/a/drm\n",
+                       "ERROR: [soundcloud] 123: This video is DRM protected\n",
+                       "[soundcloud] Extracting URL: https://soundcloud.com/a/fine\n"]
+    def wait(self): pass
+    def terminate(self): pass
+app.restart.clear()
+app.record("https://soundcloud.com/a/fine", "old error")
+app.subprocess.Popen = Fake
+app.download([], app.DEFAULTS, "x")
+assert app.failed_tracks() == [{"url": "https://soundcloud.com/a/drm", "reason": "Copy-protected (DRM) by SoundCloud"}]
 print("ok")

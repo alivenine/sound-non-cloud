@@ -5,6 +5,7 @@ from flask import Flask, abort, request, send_from_directory
 DATA = Path(os.environ.get("DATA", "/data"))
 MUSIC, CONFIG, LIKES = DATA / "music", DATA / "config.json", DATA / "likes.json"
 LISTS, SKIPPED = DATA / "playlists.json", DATA / "skipped.json"
+FAILED = DATA / "failed.json"  # track URL -> why it could not be saved
 HOMES = DATA / "folders.json"  # track id -> folder of the link it came from
 TOKEN = os.environ.get("SC_TOKEN", "")
 FORMATS = ("original", "mp3", "m4a", "opus")
@@ -89,6 +90,18 @@ def flat(url):
     return json.loads(r.stdout)
 
 
+def record(url, reason):
+    """Remember why a track failed; no reason means it went through this time."""
+    failed = load(FAILED, {})
+    if reason:
+        failed[url] = reason
+    elif failed.pop(url, None) is None:
+        return
+    tmp = FAILED.with_suffix(".tmp")
+    tmp.write_text(json.dumps(failed))
+    tmp.replace(FAILED)
+
+
 def download(urls, c, folder, extra=()):
     global current
     (DATA / "batch.txt").write_text("\n".join(urls))
@@ -105,11 +118,20 @@ def download(urls, c, folder, extra=()):
     current = p
     if restart.is_set():
         p.terminate()
+    url = reason = None
     for line in p.stdout:
         log(line)
+        if line.startswith("[soundcloud] Extracting URL: "):
+            if url:
+                record(url, reason)
+            url, reason = line.split(": ", 1)[1].strip(), None
+        elif line.startswith("ERROR:"):
+            reason = re.sub(r"^ERROR: (\[[^\]]+\] [^ ]+: )?", "", line.strip())[:200]
         if line.startswith(("[soundcloud] Extracting URL", "[youtube] Extracting URL")):
             state["done"] += 1
     p.wait()
+    if url and not restart.is_set():
+        record(url, reason)
 
 
 def notify(url, message):
@@ -376,6 +398,12 @@ def icon(ext):
     if ext not in ("svg", "png"):
         abort(404)
     return send_from_directory(app.root_path, f"icon.{ext}")
+
+
+@app.get("/api/failed")
+def failed_tracks():
+    return [{"url": u, "reason": "Copy-protected (DRM) by SoundCloud" if "DRM" in r else r}
+            for u, r in load(FAILED, {}).items()]
 
 
 @app.get("/api/groups")
