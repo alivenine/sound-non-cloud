@@ -1,4 +1,4 @@
-import json, os, re, subprocess, threading, time, urllib.request
+import functools, json, os, re, subprocess, threading, time, urllib.request
 from pathlib import Path
 from flask import Flask, abort, request, send_from_directory
 
@@ -10,7 +10,7 @@ FORMATS = ("original", "mp3", "m4a", "opus")
 SOURCES = ("likes", "playlists", "reposts")
 HOURS = (0.5, 1, 6, 12, 24)
 AUDIO = (".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aiff")
-DEFAULTS = {"url": "", "hours": 6, "format": "original", "original": False,
+DEFAULTS = {"links": [], "hours": 6, "format": "original", "original": False,
             "max_minutes": 20, "sources": ["likes", "playlists"], "notify": ""}
 AUTH = ["--username", "oauth", "--password", TOKEN] if TOKEN else []
 app = Flask(__name__, static_folder=None)
@@ -37,7 +37,26 @@ def log(line):
 
 
 def config():
-    return {**DEFAULTS, **load(CONFIG, {})}
+    c = {**DEFAULTS, **load(CONFIG, {})}
+    if c.get("url"):  # settings saved before multiple links
+        c["links"] = c["links"] or [c["url"]]
+    c.pop("url", None)
+    return c
+
+
+def link(raw):
+    """A playlist link stays as it is; anything else must be a profile."""
+    url = raw.strip().split("?")[0].rstrip("/").replace("https://m.soundcloud.com/", "https://soundcloud.com/")
+    if re.fullmatch(r"https://soundcloud\.com/[\w-]+/sets/[\w-]+(/s-\w+)?", url):
+        return url
+    return likes_url(url)
+
+
+def likes_by_account():
+    saved = load(LIKES, {})
+    if isinstance(saved, list):  # old format: one account
+        saved = {config()["links"][0]: saved} if config()["links"] else {}
+    return saved
 
 
 def format_args(c):
@@ -98,36 +117,50 @@ def safe_name(title):
     return re.sub(r"[^\w \-().]", "_", title or "").strip(" .")[:80] or "playlist"
 
 
-def read_playlists(c, liked_sets):
-    urls = list(liked_sets)
-    try:
-        urls += [e["url"] for e in flat(c["url"].removesuffix("likes") + "sets")["entries"]]
-    except Exception as e:
-        log(f"Couldn't list your playlists: {e}")
-    old, found, tracks = load(LISTS, {}), {}, {}
-    for url in dict.fromkeys(urls):
+def read_account(c, account, lists):
+    """Tracks to save from one account; records its likes, playlists and reposts."""
+    base = account.removesuffix("likes")
+    entries = flat(account)["entries"]
+    likes = likes_by_account()
+    before = likes.get(account, [])
+    singles = [e for e in entries if "/sets/" not in e["url"]]
+    if before and not singles:  # a glitch must not mark the whole library as removed
+        raise RuntimeError("SoundCloud returned no likes; keeping the last list")
+    likes[account] = [str(e["id"]) for e in singles]
+    LIKES.write_text(json.dumps(likes))
+    missing = set(before) - {i for ids in likes.values() for i in ids}
+    if missing:
+        names = [f"- {t['title']} by {t['artist']}" for t in library() if t["id"] in missing]
+        notify(c["notify"], f"{len(missing)} song(s) left your SoundCloud likes (removed or unliked)\n"
+               + "\n".join(names))
+    # likes are always read (for the removed check) but only downloaded if selected
+    tracks = singles if "likes" in c["sources"] else []
+    if "playlists" in c["sources"]:
+        urls = [e["url"] for e in entries if "/sets/" in e["url"]]
         try:
-            data = flat(url)
+            urls += [e["url"] for e in flat(base + "sets")["entries"]]
         except Exception as e:
-            log(f"Couldn't read playlist: {e}")
-            found.update({k: v for k, v in old.items() if v.get("url") == url})
-            continue
-        found[str(data["id"])] = {"url": url, "title": data.get("title"),
-                                  "ids": [str(t["id"]) for t in data["entries"]]}
-        tracks.update({str(t["id"]): t for t in data["entries"]})
-    if "reposts" in old:
-        found["reposts"] = old["reposts"]
-    LISTS.write_text(json.dumps(found))
-    return list(tracks.values())
-
-
-def read_reposts(c):
-    entries = flat(c["url"].removesuffix("likes") + "reposts")["entries"]
-    tracks = [e for e in entries if "/sets/" not in e["url"]]
-    lists = load(LISTS, {})
-    lists["reposts"] = {"title": "Reposts", "ids": [str(e["id"]) for e in tracks]}
-    LISTS.write_text(json.dumps(lists))
+            log(f"Couldn't list playlists: {e}")
+        for url in dict.fromkeys(urls):
+            tracks += read_playlist(url, lists)
+    if "reposts" in c["sources"]:
+        reposts = [e for e in flat(base + "reposts")["entries"] if "/sets/" not in e["url"]]
+        name = base.rstrip("/").rsplit("/", 1)[1]
+        lists[f"reposts-{name}"] = {"title": f"Reposts by {name}", "ids": [str(e["id"]) for e in reposts]}
+        tracks += reposts
     return tracks
+
+
+def read_playlist(url, lists):
+    try:
+        data = flat(url)
+    except Exception as e:
+        log(f"Couldn't read playlist: {e}")
+        return []
+    lists[str(data["id"])] = {"url": url, "title": data.get("title"),
+                              "ids": [str(t["id"]) for t in data["entries"]]}
+    LISTS.write_text(json.dumps(lists))
+    return data["entries"]
 
 
 def write_playlists():
@@ -144,29 +177,21 @@ def sync():
     state.update(running=True, log=[], done=0, total=0, result="")
     try:
         c = config()
-        if not c["url"]:
-            return log("Set your profile URL first.")
+        if not c["links"]:
+            return log("Add an account or playlist link first.")
         MUSIC.mkdir(parents=True, exist_ok=True)
-        log("Reading likes...")
-        entries = flat(c["url"])["entries"]
-        before = load(LIKES, [])
-        tracks = [e for e in entries if "/sets/" not in e["url"]]
-        if before and not tracks:  # a glitch must not mark the whole library as removed
-            raise RuntimeError("SoundCloud returned no likes; keeping the last list")
-        now = [str(e["id"]) for e in tracks]
-        LIKES.write_text(json.dumps(now))
-        missing = set(before) - set(now)
-        if missing:
-            names = [f"- {t['title']} by {t['artist']}" for t in library() if t["id"] in missing]
-            notify(c["notify"], f"{len(missing)} song(s) left your SoundCloud likes (removed or unliked)\n"
-                   + "\n".join(names))
-        # likes are always read (for the removed check) but only downloaded if selected
-        if "likes" not in c["sources"]:
-            tracks = []
-        if "playlists" in c["sources"]:
-            tracks += read_playlists(c, [e["url"] for e in entries if "/sets/" in e["url"]])
-        if "reposts" in c["sources"]:
-            tracks += read_reposts(c)
+        log("Reading your links...")
+        # entries for removed links stay, so their songs aren't marked as removed
+        lists, tracks, broken = load(LISTS, {}), [], 0
+        for url in c["links"]:
+            try:
+                tracks += read_playlist(url, lists) if "/sets/" in url else read_account(c, url, lists)
+            except Exception as e:
+                broken += 1
+                log(f"Error reading {url}: {e}")
+        if broken == len(c["links"]):
+            raise RuntimeError("no link could be read")
+        LISTS.write_text(json.dumps(lists))
         tracks = list({str(t["id"]): t for t in tracks}.values())
         new = pending(tracks, c["max_minutes"])
         state["total"] = len(new)
@@ -215,8 +240,18 @@ def rescue(video):
         lock.release()
 
 
+KEYS = ("id", "extractor_key", "uploader", "title", "genre", "upload_date", "duration", "view_count",
+        "like_count", "license", "description", "tags", "webpage_url")
+
+
+@functools.lru_cache(maxsize=None)
+def info(path, mtime):  # info.json files are big; parse each once
+    data = json.loads(path.read_text())
+    return {k: data.get(k) for k in KEYS}
+
+
 def library():
-    liked = {i: n for n, i in enumerate(load(LIKES, []))}
+    liked = {i: n for n, i in enumerate(i for ids in likes_by_account().values() for i in ids)}
     listed = {i for pl in load(LISTS, {}).values() for i in pl["ids"]}
     files = {}
     for p in MUSIC.glob("*"):
@@ -224,15 +259,13 @@ def library():
         files.setdefault(stem, {})["." + ext] = p.name
     out = []
     for f in MUSIC.glob("*.info.json"):
-        i = json.loads(f.read_text())
+        i = info(f, f.stat().st_mtime_ns)
         sib = files[f.name.removesuffix(".info.json")]
         audio = next((sib[x] for x in AUDIO if x in sib), None)
         if not audio:
             continue
-        keys = ("title", "genre", "upload_date", "duration", "view_count", "like_count",
-                "license", "description", "tags", "webpage_url")
         key, youtube = str(i.get("id")), i.get("extractor_key") == "Youtube"
-        out.append({**{k: i.get(k) for k in keys}, "id": key, "youtube": youtube, "artist": i.get("uploader"),
+        out.append({**i, "id": key, "youtube": youtube, "artist": i.get("uploader"),
                     "file": audio, "art": sib.get(".jpg") or sib.get(".png"),
                     "size": (MUSIC / audio).stat().st_size, "added": f.stat().st_mtime,
                     "order": liked.get(key, len(liked)),
@@ -256,6 +289,13 @@ def tracks():
     return library()
 
 
+@app.get("/api/groups")
+def groups():
+    name = lambda url: url.split("/")[3]
+    out = [{"name": f"Liked by {name(u)}", "ids": ids} for u, ids in likes_by_account().items()]
+    return out + [{"name": pl["title"], "ids": pl["ids"]} for pl in load(LISTS, {}).values()]
+
+
 @app.get("/music/<path:name>")
 def music(name):
     if name.endswith((".json", ".m3u8")):
@@ -270,9 +310,10 @@ def settings():
     if state["running"]:
         return {"error": "Wait for the current check to finish."}, 409
     try:
-        url = likes_url(body["url"])
-    except (ValueError, KeyError, AttributeError):
-        return {"error": "Enter your profile link, like https://soundcloud.com/yourname"}, 400
+        links = list(dict.fromkeys(link(x) for x in body["links"] if x.strip()))
+        assert links
+    except (ValueError, KeyError, TypeError, AttributeError, AssertionError):
+        return {"error": "Each line must be a profile or playlist link from soundcloud.com"}, 400
     if body.get("format") not in FORMATS or body.get("hours") not in HOURS:
         return {"error": "Unknown format or interval."}, 400
     minutes, hook = body.get("max_minutes", 20), str(body.get("notify", "")).strip()
@@ -283,10 +324,8 @@ def settings():
         return {"error": "Pick at least one thing to save."}, 400
     if hook and not hook.startswith(("https://", "http://")):
         return {"error": "Notification link must start with https://"}, 400
-    if url != config()["url"]:
-        LIKES.unlink(missing_ok=True)
-        LISTS.unlink(missing_ok=True)
-    CONFIG.write_text(json.dumps({"url": url, "hours": body["hours"], "format": body["format"],
+    LIKES.write_text(json.dumps(likes_by_account()))  # convert the old format before links change
+    CONFIG.write_text(json.dumps({"links": links, "hours": body["hours"], "format": body["format"],
                                   "original": body.get("original") is True,
                                   "max_minutes": minutes, "sources": sources,
                                   "notify": hook}))
@@ -333,7 +372,7 @@ def start_sync():
 def schedule():
     while True:
         c = config()
-        if c["url"] and time.time() >= state["last"] + c["hours"] * 3600:
+        if c["links"] and time.time() >= state["last"] + c["hours"] * 3600:
             sync()
         time.sleep(5)
 

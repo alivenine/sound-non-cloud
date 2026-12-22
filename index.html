@@ -15,7 +15,7 @@ h1,h2{font-family:"Bricolage Grotesque",system-ui,sans-serif;line-height:1.05;ma
 h1{font-size:clamp(2.2rem,7vw,4rem);font-weight:800;letter-spacing:-.03em}
 h2{font-size:1.4rem;font-weight:500}
 input,select,button{font:inherit;color:inherit}
-input:not([type=checkbox]),select{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:.6rem .7rem;min-width:0}
+input:not([type=checkbox]),select,textarea{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:.6rem .7rem;min-width:0}
 button{cursor:pointer;border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:.55rem .9rem}
 button.main{background:var(--accent);border-color:var(--accent);color:light-dark(#fff,#101a2e);font-weight:600}
 button:disabled{opacity:.5;cursor:default}
@@ -65,7 +65,7 @@ audio{width:100%;max-width:70rem;display:block;margin:auto}
   <progress id="bar" hidden></progress>
   <details id="setup"><summary>Settings</summary>
     <form id="form">
-      <label class="wide">Your profile or likes link<input name="url" type="url" required placeholder="https://soundcloud.com/yourname"></label>
+      <label class="wide">Accounts and playlists, one link per line<textarea name="links" rows="3" required placeholder="https://soundcloud.com/yourname&#10;https://soundcloud.com/someone/sets/their-playlist"></textarea></label>
       <fieldset class="wide"><legend>Save</legend>
         <label><input type="checkbox" name="sources" value="likes"> Liked tracks</label>
         <label><input type="checkbox" name="sources" value="playlists"> Playlists (mine and liked)</label>
@@ -89,6 +89,7 @@ audio{width:100%;max-width:70rem;display:block;margin:auto}
 
 <div class="row">
   <input id="q" type="search" placeholder="Search title, artist, genre or tag" aria-label="Search">
+  <select id="group" aria-label="Show playlist or account"><option value="">Everything</option></select>
   <button id="all" aria-pressed="true">All songs</button>
   <button id="only" aria-pressed="false">No longer on my account</button>
   <button id="shuffle" aria-pressed="false">Shuffle</button>
@@ -114,7 +115,7 @@ const $ = id => document.getElementById(id);
 const src = n => "/music/" + encodeURIComponent(n);
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-let tracks = [], shown = [], current, onlyGone = false, seen, filled = false;
+let tracks = [], shown = [], current, onlyGone = false, seen, loaded = 0, filled = false, groups = [];
 
 function play(t) {
   if (!t) return;
@@ -148,7 +149,8 @@ function details(t) {
 }
 function render() {
   const q = $("q").value.toLowerCase();
-  shown = tracks.filter(t => (!onlyGone || t.gone) && `${t.title} ${t.artist} ${t.genre} ${t.tags}`.toLowerCase().includes(q));
+  const g = groups[$("group").value], ids = g && new Set(g.ids);
+  shown = tracks.filter(t => (!ids || ids.has(t.id)) && (!onlyGone || t.gone) && `${t.title} ${t.artist} ${t.genre} ${t.tags}`.toLowerCase().includes(q));
   $("wall").replaceChildren(...shown.map(t => {
     const cover = el("button", {className: "cover", ariaLabel: "Play " + t.title, onclick: () => play(t)});
     if (t.art) cover.append(el("img", {src: src(t.art), alt: "", loading: "lazy"}));
@@ -156,11 +158,15 @@ function render() {
     return el("li", {}, cover, el("button", {className: "name", title: "Details", onclick: () => details(t)},
       el("span", {textContent: t.title}), el("span", {textContent: t.artist})));
   }));
-  $("empty").textContent = shown.length ? "" : tracks.length ? "Nothing matches." : "No songs saved yet. Add your profile link above to start.";
+  $("empty").textContent = shown.length ? "" : tracks.length ? "Nothing matches." : "No songs saved yet. Add your profile or playlist link above to start.";
   mark();
 }
 async function load() {
   tracks = await (await fetch("/api/tracks")).json();
+  groups = await (await fetch("/api/groups")).json();
+  const picked = $("group").value;
+  $("group").replaceChildren(el("option", {value: "", textContent: "Everything"}), ...groups.map((g, i) => el("option", {value: i, textContent: g.name})));
+  $("group").value = picked;
   const gone = tracks.filter(t => t.gone).length;
   $("only").textContent = `No longer on my account (${gone})`;
   render();
@@ -168,20 +174,22 @@ async function load() {
 const when = s => new Date(s * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
 async function poll() {
   const s = await (await fetch("/api/state")).json();
-  const key = `${s.running} ${s.done} ${s.last}`;
-  if (key !== seen) { seen = key; await load(); }
+  // redraw when a check ends, and only every 30 s while it runs
+  const key = `${s.running} ${s.last}`;
+  if (key !== seen || (s.running && Date.now() - loaded > 30000)) { seen = key; loaded = Date.now(); await load(); }
   if (!filled) {
     const f = $("form").elements;
-    f.url.value = s.url; f.hours.value = s.hours; f.format.value = s.format; f.original.checked = s.original;
+    f.links.value = s.links.join("\n"); f.hours.value = s.hours; f.format.value = s.format; f.original.checked = s.original;
     f.max_minutes.value = s.max_minutes; for (const box of f.sources) box.checked = s.sources.includes(box.value); f.notify.value = s.notify;
-    $("setup").open = !s.url; filled = true;
+    $("setup").open = !s.links.length; filled = true;
     $("token").textContent = s.token ? " Signed in with your token." : " Private and Go+ tracks need SC_TOKEN set on the server.";
   }
-  $("headline").textContent = !s.url ? "Connect your SoundCloud" : `Watching ${s.url.split("/")[3]}: ${plural(tracks.length, "song")} saved`;
-  $("status").textContent = !s.url ? "New songs will be saved here automatically." :
+  const names = s.links.map(u => u.split("/")[3]);
+  $("headline").textContent = !names.length ? "Connect your SoundCloud" : `Watching ${names.length > 1 ? plural(names.length, "link") : names[0]}: ${plural(tracks.length, "song")} saved`;
+  $("status").textContent = !names.length ? "New songs will be saved here automatically." :
     s.running ? (s.total ? `Downloading ${Math.max(s.done, 1)} of ${s.total}` : "Reading your account…") :
     s.last ? `${s.result} Checked ${when(s.last)}, next check ${when(s.next)}.` : "Waiting to check.";
-  $("check").hidden = !s.url; $("check").disabled = s.running;
+  $("check").hidden = !names.length; $("check").disabled = s.running;
   $("bar").hidden = !s.running;
   if (s.total) { $("bar").max = s.total; $("bar").value = Math.max(s.done - 1, 0); } else $("bar").removeAttribute("value");
   $("log").textContent = s.log.join("\n");
@@ -206,11 +214,11 @@ $("find").onsubmit = async e => {
 $("form").onsubmit = e => {
   e.preventDefault();
   const f = e.target.elements;
-  post("/api/settings", {url: f.url.value, hours: Number(f.hours.value), format: f.format.value, original: f.original.checked,
+  post("/api/settings", {links: f.links.value.split("\n"), hours: Number(f.hours.value), format: f.format.value, original: f.original.checked,
     max_minutes: Number(f.max_minutes.value), sources: [...f.sources].filter(b => b.checked).map(b => b.value), notify: f.notify.value});
 };
 $("check").onclick = () => post("/api/sync", {});
-$("q").oninput = render;
+$("q").oninput = $("group").onchange = render;
 for (const [id, v] of [["all", false], ["only", true]]) $(id).onclick = () => {
   onlyGone = v; $("all").ariaPressed = !v; $("only").ariaPressed = v; render();
 };

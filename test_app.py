@@ -24,7 +24,7 @@ assert c.post("/api/sync", data={"url": "x"}).status_code == 415
 assert app.pending([{"id": "1"}, {"id": "2"}]) == [{"id": "2"}]
 assert "-x" not in app.format_args(app.DEFAULTS)
 assert "mp3" in app.format_args({"format": "mp3", "original": False})
-good = {"url": "https://soundcloud.com/bob", "hours": 6, "format": "mp3"}
+good = {"links": ["https://soundcloud.com/bob", "", "https://soundcloud.com/amy/sets/mix"], "hours": 6, "format": "mp3"}
 app.start_sync = lambda: None
 assert c.post("/api/settings", json=good).status_code == 200 and app.config()["format"] == "mp3"
 assert c.post("/api/settings", json={**good, "format": "exe"}).status_code == 400
@@ -42,4 +42,11 @@ assert (app.MUSIC / "_mix [9].m3u8").read_text() == "#EXTM3U\na [2].m4a\n"
 assert c.post("/api/settings", json={**good, "sources": []}).status_code == 400
 assert c.post("/api/settings", json={**good, "sources": ["reposts"]}).status_code == 200
 assert app.likes_url("https://soundcloud.com/bob/reposts") == "https://soundcloud.com/bob/likes"
+assert c.post("/api/settings", json={**good, "links": ["https://evil.com/x"]}).status_code == 400
+assert c.post("/api/settings", json={**good, "links": []}).status_code == 400
+app.CONFIG.write_text('{"url": "https://soundcloud.com/bob/likes"}')
+app.LIKES.write_text('["1"]')
+assert app.config()["links"] == ["https://soundcloud.com/bob/likes"]
+assert app.likes_by_account() == {"https://soundcloud.com/bob/likes": ["1"]}
+assert app.groups()[0] == {"name": "Liked by bob", "ids": ["1"]}
 print("ok")
