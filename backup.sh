@@ -11,7 +11,7 @@ F="$OUT/sound-non-cloud-$(date +%F).tar"
 mkdir -p "$OUT"
 # audio is already compressed, so no gzip; tar exit 1 only means a file changed while reading
 # .env holds the SoundCloud token, so it stays out
-tar -cf "$F" --exclude='*.part' --exclude='.env' -C / "${STACK#/}" "${SHARE#/}/sound-non-cloud" || [ $? -eq 1 ]
+tar -cf "$F" --exclude='*.part' --exclude='.env' --exclude='pylib' -C / "${STACK#/}" "${SHARE#/}/sound-non-cloud" || [ $? -eq 1 ]
 tar -tf "$F" >/dev/null
 rclone copy "$F" "$REMOTE"
 # prune only after the new copy is safely uploaded

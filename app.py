@@ -89,6 +89,9 @@ def download(urls, c, extra=()):
     p = subprocess.Popen(
         ["yt-dlp", *extra, *format_args(c), "-i", "--newline", "--no-progress",
          "--download-archive", str(DATA / "done.txt"), "--embed-metadata", "--embed-thumbnail",
+         # SoundCloud tracks rarely have an album; tag them as singles so players don't lump them together
+         "--parse-metadata", "%(album,title)s:%(meta_album)s",
+         "--parse-metadata", "%(album_artist,artist,uploader)s:%(meta_album_artist)s",
          "--write-info-json", "--write-thumbnail", "--sleep-requests", "1",
          "-o", str(MUSIC / "%(uploader).80B - %(title).120B [%(id)s].%(ext)s"),
          "-a", str(DATA / "batch.txt")],
@@ -294,6 +297,38 @@ def groups():
     name = lambda url: url.split("/")[3]
     out = [{"name": f"Liked by {name(u)}", "ids": ids} for u, ids in likes_by_account().items()]
     return out + [{"name": pl["title"], "ids": pl["ids"]} for pl in load(LISTS, {}).values()]
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+@app.get("/api/ytdlp")
+def ytdlp_version():
+    current = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True).stdout.strip()
+    try:
+        with urllib.request.urlopen("https://pypi.org/pypi/yt-dlp/json", timeout=15) as r:
+            latest = json.load(r)["info"]["version"]
+    except Exception:
+        return {"error": "Couldn't reach PyPI to check."}, 502
+    return {"current": current, "latest": latest, "outdated": version_tuple(latest) > version_tuple(current)}
+
+
+@app.post("/api/ytdlp")
+def ytdlp_update():
+    request.get_json()
+    if not lock.acquire(blocking=False):  # never swap yt-dlp under a running download
+        return {"error": "Wait for the current download to finish."}, 409
+    try:
+        # --user goes to PYTHONUSERBASE in /data, which survives redeploys
+        r = subprocess.run(["pip", "install", "--user", "--upgrade", "--no-cache-dir", "yt-dlp[default,curl-cffi]"],
+                           capture_output=True, text=True, timeout=600)
+    finally:
+        lock.release()
+    if r.returncode:
+        log(r.stderr[-1000:])
+        return {"error": "Update failed. See the log."}, 502
+    return {}
 
 
 @app.get("/music/<path:name>")

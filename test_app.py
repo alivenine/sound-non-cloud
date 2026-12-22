@@ -49,4 +49,6 @@ app.LIKES.write_text('["1"]')
 assert app.config()["links"] == ["https://soundcloud.com/bob/likes"]
 assert app.likes_by_account() == {"https://soundcloud.com/bob/likes": ["1"]}
 assert app.groups()[0] == {"name": "Liked by bob", "ids": ["1"]}
+assert app.version_tuple("2026.12.01") == app.version_tuple("2026.12.1")
+assert c.post("/api/ytdlp", data="x").status_code == 415
 print("ok")

@@ -39,6 +39,14 @@ pre{max-height:12rem;overflow:auto;font-size:.75rem;white-space:pre-wrap}
 #wall{list-style:none;padding:0;display:grid;gap:1.25rem 1rem;grid-template-columns:repeat(auto-fill,minmax(10rem,1fr))}
 .cover{display:block;width:100%;aspect-ratio:1;padding:0;border:0;overflow:hidden;position:relative;background:var(--line)}
 .cover img{width:100%;height:100%;object-fit:cover;display:block}
+.view{margin-top:.75rem}.pager{justify-content:center;margin-top:1.5rem}#page{width:5rem}
+#wall.list{grid-template-columns:1fr;gap:.25rem}
+.list li{display:flex;gap:.75rem;align-items:center;background:var(--panel);border-radius:8px;padding:.35rem}
+.list .cover{width:3.5rem;flex:none;border-radius:4px}
+.list .name{flex:1;min-width:0;padding:0}
+.list .stamp{display:none}
+.list .extra{color:var(--soft);font-size:.9rem;padding-right:.5rem;white-space:nowrap}
+@media(max-width:34rem){.list .extra{display:none}}
 .playing .cover{outline:4px solid var(--accent)}
 .stamp{position:absolute;left:-.3rem;bottom:.6rem;background:var(--gone);color:light-dark(#fff,#101a2e);padding:.15rem .6rem .15rem .8rem;font-weight:600;font-size:.8rem;rotate:-4deg}
 .name{display:block;width:100%;text-align:left;border:0;background:none;padding:.4rem 0 0}
@@ -84,6 +92,10 @@ audio{width:100%;max-width:70rem;display:block;margin:auto}
     <form id="find"><label>Title and artist, or the old SoundCloud link<input name="q" required></label><button>Search</button></form>
     <ul id="found"></ul>
   </details>
+  <details id="engine"><summary>Downloader (yt-dlp)</summary>
+    <p id="ver" role="status"></p>
+    <div class="row"><button id="vcheck">Check for update</button><button class="main" id="vupdate" hidden>Update</button></div>
+  </details>
   <details><summary>Log</summary><pre id="log"></pre></details>
 </section>
 
@@ -94,8 +106,20 @@ audio{width:100%;max-width:70rem;display:block;margin:auto}
   <button id="only" aria-pressed="false">No longer on my account</button>
   <button id="shuffle" aria-pressed="false">Shuffle</button>
 </div>
+<div class="row between view">
+  <div class="row">
+    <button id="grid">Grid</button><button id="rows">List</button>
+    <label>Per page <select id="size"><option>10</option><option>20</option><option>50</option><option>100</option></select></label>
+  </div>
+  <span id="count"></span>
+</div>
 <ul id="wall"></ul>
 <p id="empty"></p>
+<nav class="row pager" aria-label="Pages">
+  <button id="first">First</button><button id="back">Previous page</button>
+  <label>Page <input id="page" type="number" min="1" value="1"></label><span id="pages"></span>
+  <button id="forward">Next page</button><button id="last">Last</button>
+</nav>
 
 <dialog id="info" aria-labelledby="ititle">
   <img id="iart" alt="">
@@ -114,12 +138,19 @@ audio{width:100%;max-width:70rem;display:block;margin:auto}
 const $ = id => document.getElementById(id);
 const src = n => "/music/" + encodeURIComponent(n);
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const clock = s => `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,"0")}`;
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-let tracks = [], shown = [], current, onlyGone = false, seen, loaded = 0, filled = false, groups = [];
+let tracks = [], shown = [], current, onlyGone = false, seen, loaded = 0, filled = false, groups = [], page = 1;
+$("size").value = localStorage.size || "50";
+let view = localStorage.view || "grid";
+const visible = () => shown.slice((page - 1) * $("size").value, page * $("size").value);
 
 function play(t) {
   if (!t) return;
-  current = t.file; $("player").src = src(t.file); $("player").play();
+  current = t.file;
+  const at = shown.findIndex(x => x.file === t.file);
+  if (at >= 0 && Math.floor(at / $("size").value) + 1 !== page) { page = Math.floor(at / $("size").value) + 1; draw(); }
+  $("player").src = src(t.file); $("player").play();
   $("now").textContent = `${t.title} by ${t.artist}`;
   if (navigator.mediaSession) navigator.mediaSession.metadata = new MediaMetadata({title: t.title, artist: t.artist, artwork: t.art ? [{src: src(t.art)}] : []});
   mark();
@@ -128,7 +159,7 @@ function step(d) {
   const i = shown.findIndex(t => t.file === current);
   play(shown[$("shuffle").ariaPressed === "true" ? Math.floor(Math.random() * shown.length) : i + d]);
 }
-function mark() { [...$("wall").children].forEach((li, i) => li.classList.toggle("playing", shown[i].file === current)); }
+function mark() { const v = visible(); [...$("wall").children].forEach((li, i) => li.classList.toggle("playing", v[i].file === current)); }
 function details(t) {
   $("iart").src = t.art ? src(t.art) : "data:,"; $("iart").hidden = !t.art;
   $("ititle").textContent = t.title; $("iartist").textContent = t.artist;
@@ -139,7 +170,7 @@ function details(t) {
   const d = t.upload_date;
   const rows = {
     Genre: t.genre, Tags: t.tags?.join(", "), Uploaded: d && `${d.slice(0,4)}-${d.slice(4,6)}-${d.slice(6)}`,
-    Length: t.duration && `${Math.floor(t.duration/60)}:${String(Math.floor(t.duration%60)).padStart(2,"0")}`,
+    Length: t.duration && clock(t.duration),
     Plays: t.view_count?.toLocaleString(), Likes: t.like_count?.toLocaleString(), License: t.license,
     File: `${t.file.split(".").pop().toUpperCase()}, ${(t.size/1048576).toFixed(1)} MB`,
     Saved: new Date(t.added*1000).toLocaleDateString()};
@@ -151,12 +182,24 @@ function render() {
   const q = $("q").value.toLowerCase();
   const g = groups[$("group").value], ids = g && new Set(g.ids);
   shown = tracks.filter(t => (!ids || ids.has(t.id)) && (!onlyGone || t.gone) && `${t.title} ${t.artist} ${t.genre} ${t.tags}`.toLowerCase().includes(q));
-  $("wall").replaceChildren(...shown.map(t => {
+  draw();
+}
+function draw() {
+  const size = Number($("size").value), pages = Math.max(1, Math.ceil(shown.length / size));
+  page = Math.min(Math.max(1, Math.floor(page) || 1), pages);
+  $("page").value = page; $("page").max = pages; $("pages").textContent = "of " + pages;
+  $("first").disabled = $("back").disabled = page === 1;
+  $("forward").disabled = $("last").disabled = page === pages;
+  $("count").textContent = plural(shown.length, "song");
+  $("wall").className = view === "list" ? "list" : "";
+  $("grid").ariaPressed = view !== "list"; $("rows").ariaPressed = view === "list";
+  $("wall").replaceChildren(...visible().map(t => {
     const cover = el("button", {className: "cover", ariaLabel: "Play " + t.title, onclick: () => play(t)});
     if (t.art) cover.append(el("img", {src: src(t.art), alt: "", loading: "lazy"}));
     if (t.gone || t.youtube) cover.append(el("span", {className: "stamp", textContent: t.youtube ? "From YouTube" : "Removed or unliked"}));
     return el("li", {}, cover, el("button", {className: "name", title: "Details", onclick: () => details(t)},
-      el("span", {textContent: t.title}), el("span", {textContent: t.artist})));
+      el("span", {textContent: t.title}), el("span", {textContent: t.artist})),
+      ...(view === "list" ? [el("span", {className: "extra", textContent: [t.genre, t.duration && clock(t.duration)].filter(Boolean).join(", ")})] : []));
   }));
   $("empty").textContent = shown.length ? "" : tracks.length ? "Nothing matches." : "No songs saved yet. Add your profile or playlist link above to start.";
   mark();
@@ -211,6 +254,22 @@ $("find").onsubmit = async e => {
     el("button", {textContent: "Save", onclick: () => post("/api/rescue", {id: v.id})}))));
   if (!found.length) $("found").replaceChildren(el("li", {textContent: "Nothing found."}));
 };
+async function checkVersion() {
+  $("ver").textContent = "Checking…"; $("vupdate").hidden = true;
+  const r = await fetch("/api/ytdlp"), v = await r.json();
+  if (!r.ok) return $("ver").textContent = v.error;
+  $("ver").textContent = v.outdated ? `Version ${v.current} installed, ${v.latest} is available.` : `Version ${v.current} is up to date.`;
+  $("vupdate").hidden = !v.outdated;
+}
+$("vcheck").onclick = checkVersion;
+$("engine").ontoggle = () => $("engine").open && checkVersion();
+$("vupdate").onclick = async () => {
+  $("vupdate").disabled = true; $("ver").textContent = "Updating, about a minute…";
+  const r = await fetch("/api/ytdlp", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+  $("vupdate").disabled = false;
+  if (!r.ok) return $("ver").textContent = (await r.json()).error;
+  checkVersion();
+};
 $("form").onsubmit = e => {
   e.preventDefault();
   const f = e.target.elements;
@@ -218,9 +277,15 @@ $("form").onsubmit = e => {
     max_minutes: Number(f.max_minutes.value), sources: [...f.sources].filter(b => b.checked).map(b => b.value), notify: f.notify.value});
 };
 $("check").onclick = () => post("/api/sync", {});
-$("q").oninput = $("group").onchange = render;
+$("q").oninput = $("group").onchange = () => { page = 1; render(); };
+const go = p => { page = p; draw(); };
+$("first").onclick = () => go(1); $("back").onclick = () => go(page - 1);
+$("forward").onclick = () => go(page + 1); $("last").onclick = () => go(Math.ceil(shown.length / $("size").value));
+$("page").onchange = e => go(Number(e.target.value));
+$("size").onchange = () => { localStorage.size = $("size").value; go(1); };
+for (const [id, v] of [["grid", "grid"], ["rows", "list"]]) $(id).onclick = () => { view = localStorage.view = v; draw(); };
 for (const [id, v] of [["all", false], ["only", true]]) $(id).onclick = () => {
-  onlyGone = v; $("all").ariaPressed = !v; $("only").ariaPressed = v; render();
+  onlyGone = v; page = 1; $("all").ariaPressed = !v; $("only").ariaPressed = v; render();
 };
 $("shuffle").onclick = () => $("shuffle").ariaPressed = $("shuffle").ariaPressed !== "true";
 $("prev").onclick = () => step(-1);
