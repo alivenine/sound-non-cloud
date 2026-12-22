@@ -4,6 +4,6 @@ RUN pip install --no-cache-dir flask "yt-dlp[default,curl-cffi]" mutagen deno
 ENV HOME=/tmp
 ENV PYTHONUSERBASE=/data/pylib PATH=/data/pylib/bin:$PATH
 WORKDIR /app
-COPY app.py index.html test_app.py ./
+COPY app.py index.html icon.svg icon.png test_app.py ./
 RUN python test_app.py
 CMD ["python", "-u", "app.py"]
