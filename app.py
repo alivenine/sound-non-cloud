@@ -402,7 +402,10 @@ def icon(ext):
 
 @app.get("/api/failed")
 def failed_tracks():
-    return [{"url": u, "reason": "Copy-protected (DRM) by SoundCloud" if "DRM" in r else r}
+    # our format filter skips previews, so "not available" means a preview is all there is
+    plain = {"DRM": "Copy-protected (DRM) by SoundCloud",
+             "Requested format is not available": "SoundCloud only offers a 30-second preview of this (Go+ track)"}
+    return [{"url": u, "reason": next((v for k, v in plain.items() if k in r), r)}
             for u, r in load(FAILED, {}).items()]
 
 
