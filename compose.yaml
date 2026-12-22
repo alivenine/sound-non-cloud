@@ -1,0 +1,14 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    user: "1000:1000"
+    ports: ["100.91.189.109:3205:8000"]
+    environment:
+      SC_TOKEN: ${SC_TOKEN:-}
+    volumes:
+      - ./data:/data
+      - type: bind
+        source: /home/alivenine/smbshare/External/extsharing/Download/sound-non-cloud
+        target: /data/music
+        bind: {create_host_path: false}  # fail if the external disk is missing
