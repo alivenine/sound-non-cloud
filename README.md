@@ -2,6 +2,16 @@
 
 Keeps a local copy of your SoundCloud likes, playlists and reposts, so songs survive when artists remove them.
 
+## Features
+- Accounts (likes, playlists, reposts), single playlists, or every upload of an artist
+- Per-link settings: format, original file, length limit, check interval
+- One folder per link; each song is stored once, with tags and cover art
+- Player with grid/list view and pages; marks songs that are no longer on SoundCloud
+- Notifications (Discord or ntfy), YouTube search for lost songs, list of tracks that couldn't be saved
+- One-click yt-dlp update
+
+DRM-protected tracks can't be saved.
+
 ## Run
     mkdir -p data <music folder>      # set the folder in compose.yaml (and backup.sh)
     docker compose up -d --build      # change the bind address in compose.yaml for your host
