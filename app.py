@@ -55,7 +55,7 @@ def link(raw):
 def likes_by_account():
     saved = load(LIKES, {})
     if isinstance(saved, list):  # old format: one account
-        saved = {config()["links"][0]: saved} if config()["links"] else {}
+        saved = {(config()["links"] or [""])[0]: saved}
     return saved
 
 
