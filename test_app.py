@@ -51,4 +51,12 @@ assert app.likes_by_account() == {"https://soundcloud.com/bob/likes": ["1"]}
 assert app.groups()[0] == {"name": "Liked by bob", "ids": ["1"]}
 assert app.version_tuple("2026.12.01") == app.version_tuple("2026.12.1")
 assert c.post("/api/ytdlp", data="x").status_code == 415
+assert app.safe_name("เพลงที่ชอบ") == "เพลงที่ชอบ"
+app.organize({"1": "bob"})
+assert [t["file"] for t in app.library() if t["id"] == "1"] == ["bob/a [1].m4a"]
+assert (app.MUSIC / "bob" / "a [1].info.json").exists()
+assert c.get("/music/bob%2Fa%20%5B1%5D.m4a").status_code == 200
+assert c.get("/music/bob/a%20%5B1%5D.info.json").status_code == 404
+assert c.post("/api/settings", json={**good, "links": [], "artists": ["https://soundcloud.com/amy"]}).status_code == 200
+assert app.config()["artists"] == ["https://soundcloud.com/amy/tracks"]
 print("ok")

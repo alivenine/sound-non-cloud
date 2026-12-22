@@ -73,8 +73,9 @@ audio{width:100%;max-width:70rem;display:block;margin:auto}
   <progress id="bar" hidden></progress>
   <details id="setup"><summary>Settings</summary>
     <form id="form">
-      <label class="wide">Accounts and playlists, one link per line<textarea name="links" rows="3" required placeholder="https://soundcloud.com/yourname&#10;https://soundcloud.com/someone/sets/their-playlist"></textarea></label>
-      <fieldset class="wide"><legend>Save</legend>
+      <label class="wide">Accounts (their likes) and playlists, one link per line<textarea name="links" rows="3" placeholder="https://soundcloud.com/yourname&#10;https://soundcloud.com/someone/sets/their-playlist"></textarea></label>
+      <label class="wide">Artists (every song they upload), one link per line<textarea name="artists" rows="3" placeholder="https://soundcloud.com/artistname"></textarea></label>
+      <fieldset class="wide"><legend>Save from accounts</legend>
         <label><input type="checkbox" name="sources" value="likes"> Liked tracks</label>
         <label><input type="checkbox" name="sources" value="playlists"> Playlists (mine and liked)</label>
         <label><input type="checkbox" name="sources" value="reposts"> Reposts</label>
@@ -136,7 +137,7 @@ audio{width:100%;max-width:70rem;display:block;margin:auto}
 
 <script>
 const $ = id => document.getElementById(id);
-const src = n => "/music/" + encodeURIComponent(n);
+const src = n => "/music/" + n.split("/").map(encodeURIComponent).join("/");
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
 const clock = s => `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,"0")}`;
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
@@ -172,6 +173,7 @@ function details(t) {
     Genre: t.genre, Tags: t.tags?.join(", "), Uploaded: d && `${d.slice(0,4)}-${d.slice(4,6)}-${d.slice(6)}`,
     Length: t.duration && clock(t.duration),
     Plays: t.view_count?.toLocaleString(), Likes: t.like_count?.toLocaleString(), License: t.license,
+    Folder: t.file.includes("/") && t.file.split("/")[0],
     File: `${t.file.split(".").pop().toUpperCase()}, ${(t.size/1048576).toFixed(1)} MB`,
     Saved: new Date(t.added*1000).toLocaleDateString()};
   $("meta").replaceChildren(...Object.entries(rows).filter(r => r[1]).flatMap(([k, v]) => [el("dt", {textContent: k}), el("dd", {textContent: v})]));
@@ -222,12 +224,12 @@ async function poll() {
   if (key !== seen || (s.running && Date.now() - loaded > 30000)) { seen = key; loaded = Date.now(); await load(); }
   if (!filled) {
     const f = $("form").elements;
-    f.links.value = s.links.join("\n"); f.hours.value = s.hours; f.format.value = s.format; f.original.checked = s.original;
+    f.links.value = s.links.join("\n"); f.artists.value = s.artists.join("\n"); f.hours.value = s.hours; f.format.value = s.format; f.original.checked = s.original;
     f.max_minutes.value = s.max_minutes; for (const box of f.sources) box.checked = s.sources.includes(box.value); f.notify.value = s.notify;
-    $("setup").open = !s.links.length; filled = true;
+    $("setup").open = !s.links.length && !s.artists.length; filled = true;
     $("token").textContent = s.token ? " Signed in with your token." : " Private and Go+ tracks need SC_TOKEN set on the server.";
   }
-  const names = s.links.map(u => u.split("/")[3]);
+  const names = [...s.links, ...s.artists].map(u => u.split("/")[3]);
   $("headline").textContent = !names.length ? "Connect your SoundCloud" : `Watching ${names.length > 1 ? plural(names.length, "link") : names[0]}: ${plural(tracks.length, "song")} saved`;
   $("status").textContent = !names.length ? "New songs will be saved here automatically." :
     s.running ? (s.total ? `Downloading ${Math.max(s.done, 1)} of ${s.total}` : "Reading your account…") :
@@ -273,7 +275,7 @@ $("vupdate").onclick = async () => {
 $("form").onsubmit = e => {
   e.preventDefault();
   const f = e.target.elements;
-  post("/api/settings", {links: f.links.value.split("\n"), hours: Number(f.hours.value), format: f.format.value, original: f.original.checked,
+  post("/api/settings", {links: f.links.value.split("\n"), artists: f.artists.value.split("\n"), hours: Number(f.hours.value), format: f.format.value, original: f.original.checked,
     max_minutes: Number(f.max_minutes.value), sources: [...f.sources].filter(b => b.checked).map(b => b.value), notify: f.notify.value});
 };
 $("check").onclick = () => post("/api/sync", {});

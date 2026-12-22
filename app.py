@@ -1,16 +1,17 @@
-import functools, json, os, re, subprocess, threading, time, urllib.request
+import functools, json, os, re, shutil, subprocess, threading, time, urllib.request
 from pathlib import Path
 from flask import Flask, abort, request, send_from_directory
 
 DATA = Path(os.environ.get("DATA", "/data"))
 MUSIC, CONFIG, LIKES = DATA / "music", DATA / "config.json", DATA / "likes.json"
 LISTS, SKIPPED = DATA / "playlists.json", DATA / "skipped.json"
+HOMES = DATA / "folders.json"  # track id -> folder of the link it came from
 TOKEN = os.environ.get("SC_TOKEN", "")
 FORMATS = ("original", "mp3", "m4a", "opus")
 SOURCES = ("likes", "playlists", "reposts")
 HOURS = (0.5, 1, 6, 12, 24)
 AUDIO = (".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aiff")
-DEFAULTS = {"links": [], "hours": 6, "format": "original", "original": False,
+DEFAULTS = {"links": [], "artists": [], "hours": 6, "format": "original", "original": False,
             "max_minutes": 20, "sources": ["likes", "playlists"], "notify": ""}
 AUTH = ["--username", "oauth", "--password", TOKEN] if TOKEN else []
 app = Flask(__name__, static_folder=None)
@@ -26,7 +27,7 @@ def likes_url(raw):
     url = raw.strip().split("?")[0].rstrip("/")
     url = url.replace("https://m.soundcloud.com/", "https://soundcloud.com/")
     name = url.removeprefix("https://soundcloud.com/").removesuffix("/likes")
-    name = name.removesuffix("/reposts").removesuffix("/sets")
+    name = name.removesuffix("/reposts").removesuffix("/sets").removesuffix("/tracks")
     if not url.startswith("https://soundcloud.com/") or not name or "/" in name:
         raise ValueError("expected https://soundcloud.com/yourname")
     return f"https://soundcloud.com/{name}/likes"
@@ -84,7 +85,7 @@ def flat(url):
     return json.loads(r.stdout)
 
 
-def download(urls, c, extra=()):
+def download(urls, c, folder, extra=()):
     (DATA / "batch.txt").write_text("\n".join(urls))
     p = subprocess.Popen(
         ["yt-dlp", *extra, *format_args(c), "-i", "--newline", "--no-progress",
@@ -93,7 +94,7 @@ def download(urls, c, extra=()):
          "--parse-metadata", "%(album,title)s:%(meta_album)s",
          "--parse-metadata", "%(album_artist,artist,uploader)s:%(meta_album_artist)s",
          "--write-info-json", "--write-thumbnail", "--sleep-requests", "1",
-         "-o", str(MUSIC / "%(uploader).80B - %(title).120B [%(id)s].%(ext)s"),
+         "-o", str(MUSIC / folder / "%(uploader).80B - %(title).120B [%(id)s].%(ext)s"),
          "-a", str(DATA / "batch.txt")],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for line in p.stdout:
@@ -117,7 +118,7 @@ def notify(url, message):
 
 
 def safe_name(title):
-    return re.sub(r"[^\w \-().]", "_", title or "").strip(" .")[:80] or "playlist"
+    return re.sub(r'[/\\%<>:"|?*\x00-\x1f]', "_", title or "").strip(" .")[:80] or "playlist"
 
 
 def read_account(c, account, lists):
@@ -166,6 +167,37 @@ def read_playlist(url, lists):
     return data["entries"]
 
 
+def read_artist(c, url, lists):
+    """Every upload of one artist."""
+    name = url.split("/")[3]
+    tracks = [e for e in flat(url)["entries"] if "/sets/" not in e["url"]]
+    before = lists.get(f"artist-{name}", {}).get("ids", [])
+    if before and not tracks:
+        raise RuntimeError("SoundCloud returned no songs; keeping the last list")
+    ids = [str(e["id"]) for e in tracks]
+    lists[f"artist-{name}"] = {"title": f"All songs by {name}", "ids": ids}
+    missing = set(before) - set(ids)
+    if missing:
+        names = [f"- {t['title']}" for t in library() if t["id"] in missing]
+        notify(c["notify"], f"{name} removed {len(missing)} song(s)\n" + "\n".join(names))
+    return tracks
+
+
+def organize(homes):
+    """Move each saved song (audio, cover, details) into its link's folder."""
+    for f in list(MUSIC.rglob("*.info.json")):
+        data = info(f, f.stat().st_mtime_ns)
+        folder = "From YouTube" if data["extractor_key"] == "Youtube" else homes.get(str(data["id"]))
+        if not folder or f.parent == MUSIC / folder:
+            continue
+        stem = f.name.removesuffix(".info.json")
+        (MUSIC / folder).mkdir(exist_ok=True)
+        for ext in (*AUDIO, ".jpg", ".png", ".webp", ".info.json"):
+            old = f.parent / (stem + ext)
+            if old.exists():
+                shutil.move(old, MUSIC / folder / old.name)
+
+
 def write_playlists():
     files = {t["id"]: t["file"] for t in library()}
     for key, pl in load(LISTS, {}).items():
@@ -180,21 +212,36 @@ def sync():
     state.update(running=True, log=[], done=0, total=0, result="")
     try:
         c = config()
-        if not c["links"]:
-            return log("Add an account or playlist link first.")
+        if not c["links"] and not c["artists"]:
+            return log("Add a link first.")
         MUSIC.mkdir(parents=True, exist_ok=True)
         log("Reading your links...")
         # entries for removed links stay, so their songs aren't marked as removed
-        lists, tracks, broken = load(LISTS, {}), [], 0
-        for url in c["links"]:
+        lists, homes, tracks, broken = load(LISTS, {}), {}, [], 0
+        # artists first, so their songs land in the artist's folder even if also liked
+        links = [(u, True) for u in c["artists"]] + [(u, False) for u in c["links"]]
+        for url, artist in links:
             try:
-                tracks += read_playlist(url, lists) if "/sets/" in url else read_account(c, url, lists)
+                if artist:
+                    found, folder = read_artist(c, url, lists), url.split("/")[3]
+                elif "/sets/" in url:
+                    found = read_playlist(url, lists)
+                    folder = next((p["title"] for p in lists.values() if p.get("url") == url), None)
+                else:
+                    found, folder = read_account(c, url, lists), url.split("/")[3]
             except Exception as e:
                 broken += 1
                 log(f"Error reading {url}: {e}")
-        if broken == len(c["links"]):
+                continue
+            for t in found:
+                homes.setdefault(str(t["id"]), safe_name(folder))
+            tracks += found
+        if broken == len(links):
             raise RuntimeError("no link could be read")
         LISTS.write_text(json.dumps(lists))
+        homes = {**load(HOMES, {}), **homes}
+        HOMES.write_text(json.dumps(homes))
+        organize(homes)
         tracks = list({str(t["id"]): t for t in tracks}.values())
         new = pending(tracks, c["max_minutes"])
         state["total"] = len(new)
@@ -206,7 +253,11 @@ def sync():
             args = ["--print-to-file", "pre_process:%(id)s %(duration)s", str(seen)]
             if limit:
                 args += ["--match-filter", f"duration<=?{limit}"]
-            download([e["url"] for e in new], c, AUTH + args)
+            folders = {}
+            for e in new:
+                folders.setdefault(homes.get(str(e["id"]), "Other"), []).append(e["url"])
+            for folder, urls in folders.items():
+                download(urls, c, folder, AUTH + args)
             skipped = load(SKIPPED, {})
             for line in seen.read_text().splitlines() if seen.exists() else []:
                 key, _, secs = line.partition(" ")
@@ -236,7 +287,7 @@ def rescue(video):
     try:
         MUSIC.mkdir(parents=True, exist_ok=True)
         # -x: YouTube audio arrives as .webm, which can't hold cover art
-        download([f"https://www.youtube.com/watch?v={video}"], config(), ["-x"])
+        download([f"https://www.youtube.com/watch?v={video}"], config(), "From YouTube", ["-x"])
         state["result"] = "Couldn't get that one. See the log." if pending([{"id": video}]) else "Saved from YouTube."
     finally:
         state.update(running=False)
@@ -257,13 +308,13 @@ def library():
     liked = {i: n for n, i in enumerate(i for ids in likes_by_account().values() for i in ids)}
     listed = {i for pl in load(LISTS, {}).values() for i in pl["ids"]}
     files = {}
-    for p in MUSIC.glob("*"):
+    for p in MUSIC.rglob("*"):
         stem, _, ext = p.name.rpartition(".")
-        files.setdefault(stem, {})["." + ext] = p.name
+        files.setdefault((p.parent, stem), {})["." + ext] = p.relative_to(MUSIC).as_posix()
     out = []
-    for f in MUSIC.glob("*.info.json"):
+    for f in MUSIC.rglob("*.info.json"):
         i = info(f, f.stat().st_mtime_ns)
-        sib = files[f.name.removesuffix(".info.json")]
+        sib = files[(f.parent, f.name.removesuffix(".info.json"))]
         audio = next((sib[x] for x in AUDIO if x in sib), None)
         if not audio:
             continue
@@ -346,9 +397,11 @@ def settings():
         return {"error": "Wait for the current check to finish."}, 409
     try:
         links = list(dict.fromkeys(link(x) for x in body["links"] if x.strip()))
-        assert links
+        artists = list(dict.fromkeys(likes_url(x).removesuffix("likes") + "tracks"
+                                     for x in body.get("artists", []) if x.strip()))
+        assert links or artists
     except (ValueError, KeyError, TypeError, AttributeError, AssertionError):
-        return {"error": "Each line must be a profile or playlist link from soundcloud.com"}, 400
+        return {"error": "Use soundcloud.com links: profiles or playlists on top, artist profiles below."}, 400
     if body.get("format") not in FORMATS or body.get("hours") not in HOURS:
         return {"error": "Unknown format or interval."}, 400
     minutes, hook = body.get("max_minutes", 20), str(body.get("notify", "")).strip()
@@ -360,7 +413,7 @@ def settings():
     if hook and not hook.startswith(("https://", "http://")):
         return {"error": "Notification link must start with https://"}, 400
     LIKES.write_text(json.dumps(likes_by_account()))  # convert the old format before links change
-    CONFIG.write_text(json.dumps({"links": links, "hours": body["hours"], "format": body["format"],
+    CONFIG.write_text(json.dumps({"links": links, "artists": artists, "hours": body["hours"], "format": body["format"],
                                   "original": body.get("original") is True,
                                   "max_minutes": minutes, "sources": sources,
                                   "notify": hook}))
@@ -407,7 +460,7 @@ def start_sync():
 def schedule():
     while True:
         c = config()
-        if c["links"] and time.time() >= state["last"] + c["hours"] * 3600:
+        if (c["links"] or c["artists"]) and time.time() >= state["last"] + c["hours"] * 3600:
             sync()
         time.sleep(5)
 
