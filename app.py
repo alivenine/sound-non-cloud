@@ -456,7 +456,7 @@ def rescue(video):
         lock.release()
 
 
-KEYS = ("id", "extractor_key", "uploader", "title", "genre", "upload_date", "duration", "view_count",
+KEYS = ("id", "extractor_key", "uploader", "title", "genre", "upload_date", "timestamp", "duration", "view_count",
         "like_count", "license", "description", "tags", "webpage_url")
 
 

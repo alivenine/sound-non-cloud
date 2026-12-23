@@ -55,8 +55,8 @@ main{scroll-margin-top:20rem;flex:1;width:100%;max-width:80rem;margin:0 auto;pad
 .name{display:block;width:100%;min-width:0;text-align:left;border:0;background:none;padding:.25rem 0 0;min-height:var(--ctl);border-radius:0}
 .name span{display:block}.name span:first-child{font-weight:600}.name span+span{color:var(--soft);font-size:.875rem}
 #wall.list{grid-template-columns:minmax(0,1fr);gap:0}
-.list li{display:flex;gap:.75rem;align-items:center;padding:.5rem 0;border-bottom:1px solid var(--line)}
-.list .cover{width:3rem;flex:none}.list .name{flex:1;padding:0}.list .stamp{display:none}
+.list li{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;padding:.5rem 0;border-bottom:1px solid var(--line)}
+.list .cover{width:3rem;flex:none}.list .name{flex:1;padding:0}.list .dates{flex:0 0 100%;padding-left:3.75rem}.dates span{display:block}.list .stamp{display:none}
 .list .extra{color:var(--soft);font-size:.875rem;white-space:nowrap}
 .playing .cover{outline:3px solid var(--accent)}
 .stamp{position:absolute;left:var(--gap);bottom:var(--gap);background:var(--bad);color:var(--on);padding:.125rem .5rem;border-radius:.25rem;font-weight:600;font-size:.75rem}
@@ -108,6 +108,7 @@ audio{width:100%;height:2.5rem;display:block}  /* Firefox otherwise gives it a t
   #detail,#detail.open{display:flex;position:sticky;inset:var(--pad) auto auto;z-index:1;max-height:calc(100dvh - 2 * var(--pad) - var(--player,0px));overflow:auto;box-shadow:none;border-radius:var(--r2);padding-top:var(--pad);padding-bottom:var(--pad)}
   #detail.empty,#closedetail{display:none}
   #now{display:none}
+  .list .dates{flex:0 0 17rem;padding:0}
 }
 </style>
 
@@ -235,6 +236,7 @@ const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const stamp = s => new Date(s * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
 const slug = url => url.replace("https://soundcloud.com/", "").replace(/\/(likes|tracks)$/, "");
 const linkName = url => state.links.find(l => l.url === url)?.name || slug(url);
+const fullStamp = s => new Date(s * 1000).toLocaleString([], {year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
 const kindOf = url => url.endsWith("/tracks") ? "All songs" : url.includes("/sets/") ? "Playlist" : "Account";
 const json = async url => (await fetch(url)).json();
 const wide = matchMedia("(min-width:56rem)");
@@ -296,6 +298,7 @@ function render() {
   const q = $("q").value.toLowerCase();
   const g = groups[$("group").value], ids = g && new Set(g.ids);
   shown = tracks.filter(t => (!ids || ids.has(t.id)) && (!onlyGone || t.gone) && `${t.title} ${t.artist} ${t.genre} ${t.tags}`.toLowerCase().includes(q));
+  if (!g) shown.sort((a, b) => b.added - a.added);  // everything together: newest saves first
   draw();
 }
 function draw() {
@@ -314,7 +317,10 @@ function draw() {
     if (t.gone || t.youtube) cover.append(el("span", {className: "stamp", textContent: t.youtube ? "From YouTube" : "Removed or unliked"}));
     return el("li", {}, cover, el("button", {className: "name", title: "Details", onclick: () => details(t)},
       el("span", {className: "one", textContent: t.title}), el("span", {className: "one", textContent: t.artist})),
-      ...(view === "list" && t.duration ? [el("span", {className: "extra", textContent: clock(t.duration)})] : []));
+      ...(view === "list" && t.duration ? [el("span", {className: "extra", textContent: clock(t.duration)})] : []),
+      ...(view === "list" ? [el("span", {className: "extra dates"},
+        ...(t.timestamp ? [el("span", {className: "one", textContent: "Uploaded " + fullStamp(t.timestamp)})] : []),
+        el("span", {className: "one", textContent: "Downloaded " + fullStamp(t.added)}))] : []));
   }));
   $("empty").textContent = shown.length ? "" : tracks.length ? "Nothing matches." : "No songs saved yet. Add a link under Links.";
   mark();
