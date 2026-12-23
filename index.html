@@ -43,7 +43,7 @@ fieldset{border:0;padding:0;margin:0}legend{font-weight:600;padding:0}
 header{display:grid;gap:.75rem var(--pad);padding:.75rem var(--pad);background:var(--panel);border-bottom:1px solid var(--line);align-items:center}
 nav{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--gap)}
 #activitylink{color:var(--soft);min-height:0}
-main{flex:1;width:100%;max-width:80rem;margin:0 auto;padding:var(--pad);display:flex;flex-direction:column;gap:var(--pad)}
+main{scroll-margin-top:20rem;flex:1;width:100%;max-width:80rem;margin:0 auto;padding:var(--pad);display:flex;flex-direction:column;gap:var(--pad)}
 .cols{display:grid;gap:var(--pad);grid-template-columns:minmax(0,1fr);align-items:start}
 
 /* library */
@@ -208,9 +208,10 @@ audio{width:100%}
   <form id="addform" class="stack">
     <h2>Add links</h2>
     <label class="field">SoundCloud links, one per line<textarea name="urls" rows="3" required placeholder="https://soundcloud.com/name"></textarea></label>
+    <div id="names" class="stack" style="gap:.75rem" hidden></div>
     <label class="field">For profile links, save<select name="artist"><option value="1">All their songs</option><option value="">Their likes and playlists</option></select></label>
     <div id="addopts" class="stack" style="gap:.75rem"></div>
-    <small>Playlists are detected. These settings apply to every link above; a name is used only when you add one link.</small>
+    <small>Playlists are detected. The settings below apply to every link above.</small>
     <div class="row actions"><button type="button" id="addcancel">Cancel</button><button class="main">Add</button></div>
   </form>
 </dialog>
@@ -460,6 +461,18 @@ async function post(path, body) {
   await poll(); return true;
 }
 
+// the app's Share button gives a sentence with the link in it, so pick links out of whatever was pasted
+const pasted = () => [...new Set($("addform").elements.urls.value.match(/(?:https?:\/\/)?(?:(?:on|m|www)\.)?soundcloud\.com\/[^\s"<>]+/gi))];
+const typed = new Map();  // link -> the name typed for it, kept while the box above is edited
+function nameFields() {
+  $("names").hidden = !pasted().length;
+  $("names").replaceChildren(...pasted().map(url => el("label", {className: "field"},
+    "Name for " + url.replace(/^(https?:\/\/)?((www|m)\.)?(soundcloud\.com\/)?/i, "").split("?")[0],
+    el("input", {maxLength: 60, placeholder: "Optional", value: typed.get(url) || "", oninput: e => typed.set(url, e.target.value)}))));
+}
+$("addform").elements.urls.oninput = nameFields;
+// each link gets its own name field, so the shared one is not needed here
+$("addform").elements.label.closest("label").hidden = true;
 // artists have no likes or playlists to pick from
 const addSources = () => $("addform").querySelector(".sources").hidden = !!$("addform").elements.artist.value;
 $("addform").elements.artist.onchange = addSources;
@@ -471,13 +484,12 @@ $("addcancel").onclick = () => $("add").close();
 $("addform").onsubmit = async e => {
   e.preventDefault();
   const f = e.target.elements;
-  // the app's Share button gives a sentence with the link in it, so pick links out of whatever was pasted
-  const found = f.urls.value.match(/(?:https?:\/\/)?(?:(?:on|m|www)\.)?soundcloud\.com\/[^\s"<>]+/gi);
-  if (!found) return alert("No SoundCloud link found in that text.");
-  const added = found.map(url => ({url, artist: !url.includes("/sets/") && !!f.artist.value, ...getOptions(e.target), name: found.length === 1 ? e.target.elements.label.value : ""}));
+  const found = pasted();
+  if (!found.length) return alert("No SoundCloud link found in that text.");
+  const added = found.map(url => ({url, artist: !url.includes("/sets/") && !!f.artist.value, ...getOptions(e.target), name: typed.get(url) || ""}));
   const before = state.links.length;
   if (await post("/api/settings", {links: [...state.links.map(asLink), ...added], notify: state.notify})) {
-    e.target.reset(); $("add").close();
+    e.target.reset(); typed.clear(); nameFields(); $("add").close();
     if (state.links.length === before) alert("Already in your list.");
   }
 };
