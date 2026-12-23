@@ -31,12 +31,18 @@ DRM-protected tracks can't be saved.
 | [Docker](https://www.docker.com) | Packaging |
 
 ## Run
-    mkdir -p data <music folder>      # set the folder in compose.yaml (and backup.sh)
-    docker compose up -d --build      # change the bind address in compose.yaml for your host
+    cp .env.example .env              # then edit it: folder, address, user id
+    mkdir -p data music
+    docker compose up -d --build
 
 Open port 3205, paste links (accounts and playlists, or artists for all their uploads), save. One folder per link. There is no login: keep it on a private network.
 
-- `SC_TOKEN` in `.env`: your `oauth_token` cookie, for private and Go+ tracks. Treat it like a password.
+- `SC_TOKEN` in `.env`: needed to **download the artist's original file** (WAV, FLAC and so on), and for private and Go+ tracks. Without it you get SoundCloud's stream copy, usually M4A or MP3.
+  1. Log in at soundcloud.com in a desktop browser.
+  2. Open developer tools, then Storage (Firefox) or Application (Chrome), then Cookies.
+  3. Copy the value of `oauth_token` into `.env` as `SC_TOKEN=...` and run `docker compose up -d`.
+
+  The token gives full access to your account: treat it like a password. Originals need the link's "original file" box ticked and the artist allowing downloads; WAV and AIFF are stored as FLAC (same audio, but it can hold tags and cover art). Songs already saved are not downloaded again.
 - `backup.sh`: tar + rclone upload, 90-day retention. Cron: `30 4 1,15 * *`
 - Jellyfin: add the music folder as a Music library.
 - Navidrome: mount the music folder read-only as its music folder. Songs have title, artist, album and cover tags; the `.m3u8` playlists are imported (needs an admin user).

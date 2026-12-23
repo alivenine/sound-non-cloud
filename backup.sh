@@ -2,16 +2,18 @@
 # Twice-monthly backup of sound-non-cloud (settings + audio). Keeps 90 days, locally and on OneDrive.
 set -euo pipefail
 umask 077
-STACK=/etc/komodo/stacks/sound-non-cloud
-SHARE=/home/alivenine/smbshare/External/extsharing/Download
-OUT=/home/alivenine/backups/sound-non-cloud
-REMOTE=onedrive:scicca-ghost-backups/sound-non-cloud
+STACK=$(dirname "$(readlink -f "$0")")
+# your own folders and upload target live in .env, which is not in git
+set -a; . "$STACK/.env"; set +a
+: "${MUSIC_DIR:?set it in .env}" "${BACKUP_REMOTE:?set it in .env}"
+OUT=${BACKUP_DIR:-$HOME/backups/sound-non-cloud}
+REMOTE=$BACKUP_REMOTE
 F="$OUT/sound-non-cloud-$(date +%F).tar"
-[ -d "$SHARE/sound-non-cloud" ] || { echo "$(date -Is) FAIL music folder missing"; exit 1; }
+[ -d "$MUSIC_DIR" ] || { echo "$(date -Is) FAIL music folder missing"; exit 1; }
 mkdir -p "$OUT"
 # audio is already compressed, so no gzip; tar exit 1 only means a file changed while reading
 # .env holds the SoundCloud token, so it stays out
-tar -cf "$F" --exclude='*.part' --exclude='.env' --exclude='pylib' -C / "${STACK#/}" "${SHARE#/}/sound-non-cloud" || [ $? -eq 1 ]
+tar -cf "$F" --exclude='*.part' --exclude='.env' --exclude='pylib' -C / "${STACK#/}" "${MUSIC_DIR#/}" || [ $? -eq 1 ]
 tar -tf "$F" >/dev/null
 rclone copy "$F" "$REMOTE"
 # prune only after the new copy is safely uploaded

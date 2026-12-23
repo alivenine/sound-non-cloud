@@ -94,7 +94,7 @@ dialog .stack input,dialog .stack select,dialog .stack textarea,dialog button:no
 footer{position:sticky;bottom:0;z-index:2;background:var(--panel);border-top:1px solid var(--line);padding:.75rem var(--pad) calc(.75rem + env(safe-area-inset-bottom));display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap)}
 footer .row{flex-wrap:nowrap}footer button{flex:none;min-width:var(--ctl);padding:0 .75rem;display:flex;align-items:center;justify-content:center}
 footer svg{width:1.25rem;height:1.25rem;fill:currentColor}
-audio{width:100%}
+audio{width:100%;height:2.5rem;display:block}  /* Firefox otherwise gives it a tall video-sized box */
 
 @media(min-width:56rem){
   :root{--pad:1.5rem}
@@ -163,7 +163,7 @@ audio{width:100%}
           <label class="check"><input type="checkbox" value="playlists"> Playlists (mine and liked)</label>
           <label class="check"><input type="checkbox" value="reposts"> Reposts</label>
         </fieldset>
-        <label class="check"><input type="checkbox" name="original"> Get the artist's original file when allowed</label>
+        <label class="check"><input type="checkbox" name="original"> <span>Get the artist's original file when allowed<small class="needtoken" hidden> Needs SC_TOKEN on the server, or you get the stream copy.</small></span></label>
         <button class="main" id="dsave" hidden>Save</button>
       </form>
       <h3>Past checks</h3><ul id="runs"></ul>
@@ -440,6 +440,7 @@ async function poll() {
   if (first) {
     $("alerts").elements.notify.value = s.notify;
     $("token").textContent = s.token ? "Signed in with your token." : "Private and Go+ tracks need SC_TOKEN set on the server.";
+    for (const e of document.querySelectorAll(".needtoken")) e.hidden = s.token;
     if (!s.links.length) location.hash = "links";
   }
   const who = s.link ? linkName(s.link) : "";
