@@ -1,5 +1,7 @@
 # <img src="icon.svg" width="40" alt=""> sound-non-cloud
 
+> I kept losing my favorite remixes, mixtapes, and bootlegs—so I built this to keep them all with me.
+
 Keeps a local copy of your SoundCloud likes, playlists and reposts, so songs survive when artists remove them.
 
 ![Library with covers of saved songs](docs/library.png)
