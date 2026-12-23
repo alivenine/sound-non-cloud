@@ -8,7 +8,6 @@ Keeps a local copy of your SoundCloud likes, playlists and reposts, so songs sur
 ![Links, each with its saved count and status](docs/links.png)
 <p align="center"><img src="docs/phone.png" width="520" alt="Library and Links on a phone, in dark mode"></p>
 
-Screenshots use made-up sample data.
 
 ## Features
 - Accounts (likes, playlists, reposts), single playlists, or every upload of an artist
