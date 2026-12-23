@@ -1,4 +1,4 @@
-import functools, json, os, re, shutil, subprocess, threading, time, urllib.request
+import functools, gzip, json, os, re, shutil, subprocess, threading, time, urllib.request
 from pathlib import Path
 from flask import Flask, abort, request, send_from_directory
 
@@ -7,6 +7,7 @@ MUSIC, CONFIG, LIKES = DATA / "music", DATA / "config.json", DATA / "likes.json"
 LISTS, SKIPPED = DATA / "playlists.json", DATA / "skipped.json"
 FAILED = DATA / "failed.json"  # track URL -> why it could not be saved
 HOMES = DATA / "folders.json"  # track id -> folder of the link it came from
+STATUS = DATA / "status.json"  # link URL -> its songs and past checks
 TOKEN = os.environ.get("SC_TOKEN", "")
 FORMATS = ("original", "mp3", "m4a", "opus")
 SOURCES = ("likes", "playlists", "reposts")
@@ -14,10 +15,14 @@ HOURS = (0.5, 1, 6, 12, 24)
 AUDIO = (".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aiff")
 # settings every link has on its own
 DEFAULTS = {"hours": 6, "format": "original", "original": False, "max_minutes": 20,
-            "sources": ["likes", "playlists"]}
+            "sources": ["likes", "playlists"], "name": ""}
 AUTH = ["--username", "oauth", "--password", TOKEN] if TOKEN else []
 app = Flask(__name__, static_folder=None)
-state = {"running": False, "log": [], "last": 0, "checked": {}, "done": 0, "total": 0, "result": ""}
+state = {"running": False, "log": [], "last": 0, "checked": {}, "done": 0, "total": 0, "result": "",
+         "queue": [], "link": "", "base": 0, "size": 0}
+warnings = []  # parts of the link being read that could not be read
+live = {}  # link URL -> {song id: URL}, for links read in the running check
+WEEK = 7 * 86400
 lock = threading.Lock()
 restart, current = threading.Event(), None  # set when settings change mid-check
 
@@ -50,6 +55,22 @@ def config():
             "notify": raw.get("notify", "")}
 
 
+def tidy(raw):
+    """A pasted link as the app or mobile site gives it: share links, m./www., tracking parameters."""
+    url = raw.strip()
+    if "://" not in url:
+        url = "https://" + url
+    if url.startswith(("https://on.soundcloud.com/", "http://on.soundcloud.com/")):
+        req = urllib.request.Request("https://" + url.split("://", 1)[1], headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                url = r.geturl()
+        except OSError:
+            raise ValueError("Couldn't open that share link. Try again, or paste the full link.")
+    url = url.split("?")[0].split("#")[0].rstrip("/")
+    return re.sub(r"^https?://((www|m)\.)?soundcloud\.com", "https://soundcloud.com", url)
+
+
 def link(raw):
     """A playlist link stays as it is; anything else must be a profile."""
     url = raw.strip().split("?")[0].rstrip("/").replace("https://m.soundcloud.com/", "https://soundcloud.com/")
@@ -77,8 +98,7 @@ def format_args(c):
 
 def pending(tracks, max_minutes=0):
     # yt-dlp can't tell a SoundCloud id from its URL, so skip saved ones here or it refetches every like
-    done = DATA / "done.txt"
-    have = {l.split()[-1] for l in done.read_text().splitlines() if l} if done.exists() else set()
+    have = done_ids()
     long = {i for i, secs in load(SKIPPED, {}).items() if max_minutes and secs > max_minutes * 60}
     return [e for e in tracks if str(e["id"]) not in have | long]
 
@@ -94,12 +114,74 @@ def record(url, reason):
     """Remember why a track failed; no reason means it went through this time."""
     failed = load(FAILED, {})
     if reason:
-        failed[url] = reason
+        failed[url] = [reason, time.time()]
     elif failed.pop(url, None) is None:
         return
     tmp = FAILED.with_suffix(".tmp")
     tmp.write_text(json.dumps(failed))
     tmp.replace(FAILED)
+
+
+def failure(value):
+    return value if isinstance(value, list) else [value, 0]  # older entries are just the reason
+
+
+def failures_by_id(maps, failed):
+    """The same song can have a different URL in each link, so match failures by id."""
+    out = {}
+    for tracks in maps:
+        for i, url in tracks.items():
+            if url in failed and failure(failed[url])[1] >= out.get(i, ["", -1])[1]:
+                out[i] = failure(failed[url])
+    return out
+
+
+def hopeless(entry):
+    """Failed for a reason that won't change soon; retrying every check would hammer SoundCloud."""
+    reason, at = entry
+    kind = why(reason)[0]
+    return kind != "other" and not (kind == "preview" and TOKEN) and time.time() - at < WEEK
+
+
+def error_text(e):
+    lines = [x for x in str(e).splitlines() if x.strip()]
+    line = next((x for x in reversed(lines) if x.startswith("ERROR:")), lines[-1] if lines else type(e).__name__)
+    return re.sub(r"^ERROR: (\[[^\]]+\] [^ ]+: )?", "", line.strip())[:200]
+
+
+def done_ids():
+    done = DATA / "done.txt"
+    return {l.split()[-1] for l in done.read_text().splitlines() if l} if done.exists() else set()
+
+
+def add_run(url, run, **keep):
+    """Append one finished check to a link's history; keyword values replace what the link holds."""
+    status = load(STATUS, {})
+    entry = status.get(url, {})
+    runs = entry.get("runs", [])
+    quiet = lambda r: r["ok"] and not (r["saved"] or r["added"] or r["removed"] or r["warnings"])
+    if runs and quiet(run) and quiet(runs[-1]):  # nothing happened twice: keep only the newer one
+        runs = runs[:-1]
+    status[url] = {**entry, **keep, "runs": (runs + [{"at": time.time(), **run}])[-20:]}
+    tmp = STATUS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(status))
+    tmp.replace(STATUS)
+
+
+def finish_run(url, info_):
+    """Record what one link's check did, once its downloads are over."""
+    opts, new = info_["opts"], info_["new"]
+    done = done_ids()
+    saved = [str(e["id"]) for e in new if str(e["id"]) in done]
+    # reading the library walks the whole disk, too slow to do for every quiet link
+    titles = {t["id"]: f"{t['title']} by {t['artist']}" for t in library()} if saved or info_["removed"] else {}
+    failed = len(pending(new, opts["max_minutes"]))
+    add_run(url, {"ok": True, "warnings": info_["warnings"], "added": info_["added"],
+                  "saved": len(saved), "saved_titles": [titles[i] for i in saved if i in titles][:20],
+                  "removed": len(info_["removed"]),
+                  "removed_titles": [titles[i] for i in info_["removed"] if i in titles][:20],
+                  "failed": failed, "long": len(pending(new)) - failed},
+            tracks=info_["tracks"], sources=opts["sources"])
 
 
 def download(urls, c, folder, extra=()):
@@ -174,7 +256,8 @@ def read_account(c, account, lists):
         try:
             urls += [e["url"] for e in flat(base + "sets")["entries"]]
         except Exception as e:
-            log(f"Couldn't list playlists: {e}")
+            warnings.append(f"Couldn't list playlists: {error_text(e)}")
+            log(warnings[-1])
         for url in dict.fromkeys(urls):
             tracks += read_playlist(url, lists)
     if "reposts" in c["sources"]:
@@ -189,7 +272,8 @@ def read_playlist(url, lists):
     try:
         data = flat(url)
     except Exception as e:
-        log(f"Couldn't read playlist: {e}")
+        warnings.append(f"Couldn't read {url.removeprefix('https://soundcloud.com/')}: {error_text(e)}")
+        log(warnings[-1])
         return []
     lists[str(data["id"])] = {"url": url, "title": data.get("title"),
                               "ids": [str(t["id"]) for t in data["entries"]]}
@@ -236,12 +320,21 @@ def write_playlists():
             (MUSIC / f"{safe_name(pl['title'])} [{key}].m3u8").write_text("#EXTM3U\n" + "\n".join(lines) + "\n")
 
 
+def read_durations(seen):
+    skipped = load(SKIPPED, {})
+    for line in seen.read_text().splitlines() if seen.exists() else []:
+        key, _, secs = line.partition(" ")
+        if secs.replace(".", "", 1).isdigit():
+            skipped[key] = float(secs)
+    SKIPPED.write_text(json.dumps(skipped))
+
+
 def sync(only=None):
     """Check all links, or only the URLs that are due."""
     if not lock.acquire(blocking=False):
         return
     restart.clear()
-    state.update(running=True, log=[], done=0, total=0, result="")
+    state.update(running=True, log=[], done=0, total=0, result="", queue=[], link="", size=0)
     todo = []
     try:
         c = config()
@@ -252,28 +345,47 @@ def sync(only=None):
         todo.sort(key=lambda x: not x["url"].endswith("/tracks"))
         MUSIC.mkdir(parents=True, exist_ok=True)
         log("Reading your links...")
+        state["queue"] = [x["url"] for x in todo]
+        history = load(STATUS, {})
         # entries for removed links stay, so their songs aren't marked as removed
         lists, homes, plan, queued, broken = load(LISTS, {}), {}, [], set(), 0
         for item in todo:
             url, opts = item["url"], {**item, "notify": c["notify"]}
+            state["link"] = url
+            warnings.clear()
             try:
                 if url.endswith("/tracks"):
                     found, folder = read_artist(opts, url, lists), url.split("/")[3]
                 elif "/sets/" in url:
                     found = read_playlist(url, lists)
+                    if warnings:
+                        raise RuntimeError(warnings[-1])
                     folder = next((p["title"] for p in lists.values() if p.get("url") == url), None)
                 else:
                     found, folder = read_account(opts, url, lists), url.split("/")[3]
             except Exception as e:
                 broken += 1
                 log(f"Error reading {url}: {e}")
+                add_run(url, {"ok": False, "error": error_text(e)})
                 continue
             found = list({str(t["id"]): t for t in found}.values())
             for t in found:
                 homes.setdefault(str(t["id"]), safe_name(folder))
-            new = [t for t in pending(found, opts["max_minutes"]) if str(t["id"]) not in queued]
+            now_ = {str(t["id"]): t.get("url") for t in found}
+            known = failures_by_id([e.get("tracks", {}) for e in history.values()] + [now_], load(FAILED, {}))
+            new = [t for t in pending(found, opts["max_minutes"]) if str(t["id"]) not in queued
+                   and not (str(t["id"]) in known and hopeless(known[str(t["id"])]))]
             queued.update(str(t["id"]) for t in new)
-            plan.append((opts, new))
+            before = history.get(url, {})
+            old = before.get("tracks", {})
+            removed = []
+            if warnings:  # a half-read link must not look like songs were removed
+                now_ = {**old, **now_}
+            elif before.get("sources") == opts["sources"]:
+                removed = [i for i in old if i not in now_]
+            live[url] = now_
+            plan.append({"url": url, "opts": opts, "new": new, "tracks": now_, "removed": removed,
+                         "added": len(now_.keys() - old.keys()) if old else 0, "warnings": list(warnings)})
         if broken == len(todo):
             raise RuntimeError("no link could be read")
         LISTS.write_text(json.dumps(lists))
@@ -288,7 +400,9 @@ def sync(only=None):
         if queued:
             seen = DATA / "durations.txt"
             seen.unlink(missing_ok=True)
-            for opts, new in plan:
+            for p in plan:
+                opts, new = p["opts"], p["new"]
+                state.update(link=p["url"], base=state["done"], size=len(new))
                 args = ["--print-to-file", "pre_process:%(id)s %(duration)s", str(seen)]
                 if opts["max_minutes"]:
                     args += ["--match-filter", f"duration<=?{opts['max_minutes'] * 60}"]
@@ -299,20 +413,20 @@ def sync(only=None):
                     if restart.is_set():
                         return log("Settings changed, starting again.")
                     download(urls, opts, folder, AUTH + args)
+                if restart.is_set():
+                    return log("Settings changed, starting again.")
+                read_durations(seen)
+                finish_run(p["url"], p)
             if restart.is_set():
                 return log("Settings changed, starting again.")
-            skipped = load(SKIPPED, {})
-            for line in seen.read_text().splitlines() if seen.exists() else []:
-                key, _, secs = line.partition(" ")
-                if secs.replace(".", "", 1).isdigit():
-                    skipped[key] = float(secs)
-            SKIPPED.write_text(json.dumps(skipped))
-            failed = sum(len(pending(new, o["max_minutes"])) for o, new in plan)
-            long = sum(len(pending(new)) for _, new in plan) - failed
+            failed = sum(len(pending(p["new"], p["opts"]["max_minutes"])) for p in plan)
+            long = sum(len(pending(p["new"])) for p in plan) - failed
             state["result"] = (f"Saved {len(queued) - failed - long} new."
                                + (f" {long} too long, skipped." if long else "")
-                               + (f" {failed} failed, will retry." if failed else ""))
+                               + (f" {failed} couldn't be saved." if failed else ""))
         else:
+            for p in plan:
+                finish_run(p["url"], p)
             state["result"] = "Nothing new."
         write_playlists()
     except Exception as e:
@@ -322,13 +436,15 @@ def sync(only=None):
         now = time.time()
         if not restart.is_set():  # an interrupted check is still due
             state["checked"] = {**state["checked"], **{x["url"]: now for x in todo}}
-        state.update(running=False, last=now)
+        live.clear()
+        state.update(running=False, last=now, queue=[], link="", size=0)
         lock.release()
 
 
 def rescue(video):
     if not lock.acquire(blocking=False):
         return
+    restart.clear()
     state.update(running=True, log=[], done=0, total=1, result="")
     try:
         MUSIC.mkdir(parents=True, exist_ok=True)
@@ -351,6 +467,14 @@ def info(path, mtime):  # info.json files are big; parse each once
 
 
 def library():
+    """Reading thousands of files takes seconds, so keep the list until a folder or a list changes."""
+    key = [(d, os.stat(d).st_mtime_ns) for d, _, _ in os.walk(MUSIC)]
+    key += [(str(f), f.stat().st_mtime_ns, f.stat().st_size) for f in (LIKES, LISTS, CONFIG) if f.exists()]
+    return cached_library(str(key))
+
+
+@functools.lru_cache(maxsize=1)
+def cached_library(key):
     liked = {i: n for n, i in enumerate(i for ids in likes_by_account().values() for i in ids)}
     listed = {i for pl in load(LISTS, {}).values() for i in pl["ids"]}
     files = {}
@@ -388,9 +512,30 @@ def get_state():
     return {**state, **c, "next": min(map(next_check, c["links"]), default=0), "token": bool(TOKEN)}
 
 
+@app.after_request
+def small_json(res):
+    """Compress JSON, and send an empty 304 when the browser already has it: the page polls."""
+    if request.method != "GET" or res.status_code != 200 or res.mimetype != "application/json":
+        return res
+    res.add_etag()
+    res.headers["Cache-Control"] = "no-cache"
+    res.make_conditional(request)
+    if res.status_code == 200 and "gzip" in request.headers.get("Accept-Encoding", ""):
+        res.set_data(gzip.compress(res.get_data(), 5))
+        res.headers["Content-Encoding"] = "gzip"
+    return res
+
+
 @app.get("/api/tracks")
 def tracks():
-    return library()
+    # descriptions are a third of the list; /api/info gives one when its song is opened
+    return [{k: v for k, v in t.items() if k != "description"} for t in library()]
+
+
+@app.get("/api/info")
+def track_info():
+    name = request.args.get("file")
+    return {"description": next((t["description"] for t in library() if t["file"] == name), None)}
 
 
 @app.get("/icon.<ext>")
@@ -400,20 +545,89 @@ def icon(ext):
     return send_from_directory(app.root_path, f"icon.{ext}")
 
 
+def why(reason):
+    # our format filter skips previews, so "not available" means a preview is all there is
+    if "DRM" in reason:
+        return "drm", "Copy-protected (DRM) by SoundCloud"
+    if "Requested format is not available" in reason:
+        return "preview", "SoundCloud only offers a 30-second preview of this (Go+ track)"
+    return ("geo" if "geo restriction" in reason else "other"), reason
+
+
+@functools.lru_cache(maxsize=1)
+def read_status(mtime):  # big with many links and polled often; parse once per change. Don't mutate.
+    return load(STATUS, {})
+
+
+def current_status():
+    return read_status(STATUS.stat().st_mtime_ns if STATUS.exists() else 0)
+
+
+@app.get("/api/links")
+def link_status():
+    c, status = config(), current_status()
+    done, failed, skipped = done_ids(), load(FAILED, {}), load(SKIPPED, {})
+    reasons = failures_by_id([e.get("tracks", {}) for e in status.values()] + list(live.values()), failed)
+    out = []
+    for item in c["links"]:
+        url, entry = item["url"], status.get(item["url"], {})
+        runs = entry.get("runs", [])
+        counts = dict.fromkeys(("saved", "waiting", "long", "preview", "geo", "drm", "other"), 0)
+        tracks = live.get(url, entry.get("tracks"))
+        for i in tracks or {}:
+            if i in done:
+                counts["saved"] += 1
+            elif item["max_minutes"] and skipped.get(i, 0) > item["max_minutes"] * 60:
+                counts["long"] += 1
+            else:
+                counts[why(reasons[i][0])[0] if i in reasons else "waiting"] += 1
+        streak = next((n for n, r in enumerate(reversed(runs)) if r["ok"]), len(runs))
+        now = None
+        if state["running"] and url == state["link"] and state["size"]:
+            now = f"Downloading {min(max(state['done'] - state['base'], 1), state['size'])} of {state['size']}"
+        elif state["running"] and url == state["link"]:
+            now = "Reading from SoundCloud"
+        elif state["running"] and url in state["queue"]:
+            now = "In this check"
+        elif state["checked"].get(url, 0) == 0:
+            now = "Queued"
+        last = runs[-1] if runs else None
+        problem = ""
+        if last and not last["ok"]:
+            problem = (f"Failed {streak} checks in a row" if streak > 1 else "Last check failed") + f": {last['error']}"
+        elif last:
+            # a week, so an alert on the page doesn't vanish at the next check
+            gone = sum(r.get("removed", 0) for r in runs if r["at"] > time.time() - WEEK)
+            problem = ". ".join([*last["warnings"], *([f"{gone} song{'s' * (gone != 1)} removed in the last 7 days"] if gone else [])])
+        out.append({"url": url, "now": now, "counts": counts, "known": tracks is not None, "problem": problem,
+                    "last": last and last["at"], "next": next_check(item)})
+    return out
+
+
+@app.get("/api/runs")
+def link_runs():
+    return current_status().get(request.args.get("url"), {}).get("runs", [])[::-1]
+
+
 @app.get("/api/failed")
 def failed_tracks():
-    # our format filter skips previews, so "not available" means a preview is all there is
-    plain = {"DRM": "Copy-protected (DRM) by SoundCloud",
-             "Requested format is not available": "SoundCloud only offers a 30-second preview of this (Go+ track)"}
-    return [{"url": u, "reason": next((v for k, v in plain.items() if k in r), r)}
-            for u, r in load(FAILED, {}).items()]
+    return [dict(zip(("url", "kind", "reason"), (u, *why(failure(v)[0])))) for u, v in load(FAILED, {}).items()]
 
 
 @app.get("/api/groups")
 def groups():
     name = lambda url: url.split("/")[3]
     out = [{"name": f"Liked by {name(u)}", "ids": ids} for u, ids in likes_by_account().items()]
-    return out + [{"name": pl["title"], "ids": pl["ids"]} for pl in load(LISTS, {}).values()]
+    for key, pl in load(LISTS, {}).items():
+        url = pl.get("url") or (f"https://soundcloud.com/{key[7:]}/tracks" if key.startswith("artist-") else None)
+        out.append({"name": pl["title"], "ids": pl["ids"], **({"url": url} if url else {})})
+    # artist and playlist links have a group above already
+    status = current_status()
+    named = {x["url"]: x["name"] for x in config()["links"] if x["name"]}
+    for group in out:
+        group["name"] = named.get(group.get("url"), group["name"])
+    return out + [{"name": "Link: " + (x["name"] or name(x["url"])), "url": x["url"], "ids": list(status[x["url"]]["tracks"])}
+                  for x in config()["links"] if x["url"].endswith("/likes") and "tracks" in status.get(x["url"], {})]
 
 
 def version_tuple(v):
@@ -459,12 +673,15 @@ def music(name):
 def clean_link(item):
     """Validate one link's settings from the browser; raises ValueError with a message."""
     try:
-        if item.get("artist"):
-            url = likes_url(item["url"]).removesuffix("likes") + "tracks"
-        else:
-            url = link(item["url"])
-    except (ValueError, KeyError, TypeError, AttributeError):
-        raise ValueError("Use soundcloud.com links to a profile or playlist.")
+        url = tidy(item["url"])
+    except (KeyError, TypeError, AttributeError):
+        url = ""
+    try:
+        # decided here: a share link only shows it is a playlist once opened
+        artist = item.get("artist") and "/sets/" not in url
+        url = likes_url(url).removesuffix("likes") + "tracks" if artist else link(url)
+    except ValueError:
+        raise ValueError(f"{url[:80]} isn't a profile or playlist link. Single songs can't be added.")
     c = {**DEFAULTS, **{k: item[k] for k in DEFAULTS if k in item}, "url": url}
     if c["format"] not in FORMATS or c["hours"] not in HOURS:
         raise ValueError("Unknown format or interval.")
@@ -473,6 +690,7 @@ def clean_link(item):
     if not isinstance(c["sources"], list) or not c["sources"] or not all(x in SOURCES for x in c["sources"]):
         raise ValueError("Pick at least one thing to save.")
     c["original"] = c["original"] is True
+    c["name"] = str(c["name"]).strip()[:60]  # only a label on the page; folders keep the SoundCloud name
     return c
 
 
@@ -480,7 +698,10 @@ def clean_link(item):
 def settings():
     body = request.get_json()
     try:
-        links = list({x["url"]: x for x in map(clean_link, body.get("links") or [])}.values())
+        links = {}
+        for x in map(clean_link, body.get("links") or []):
+            links.setdefault(x["url"], x)  # re-adding a link must not replace its settings
+        links = list(links.values())
     except ValueError as e:
         return {"error": str(e)}, 400
     if not links:
@@ -488,20 +709,27 @@ def settings():
     hook = str(body.get("notify", "")).strip()
     if hook and not hook.startswith(("https://", "http://")):
         return {"error": "Notification link must start with https://"}, 400
+    before = config()["links"]
+    bare = lambda x: {k: v for k, v in x.items() if k != "name"}  # renaming must not restart a check
+    same = [x["url"] for x in before if bare(x) in map(bare, links)]
     LIKES.write_text(json.dumps(likes_by_account()))  # convert the old format before links change
     CONFIG.write_text(json.dumps({"links": links, "notify": hook}))
-    state["checked"] = {}
-    restart.set()  # a running check stops and the scheduler starts it over
-    if current and current.poll() is None:
-        current.terminate()
-    start_sync()
+    # only new or edited links are due again
+    state["checked"] = {u: t for u, t in state["checked"].items() if u in same}
+    if len(same) < len(before):  # edited or removed: stop the running check, the scheduler starts it over
+        restart.set()
+        if current and current.poll() is None:
+            current.terminate()
     return {}
 
 
 @app.post("/api/sync")
 def check_now():
-    request.get_json()
-    start_sync()
+    url, links = request.get_json().get("url"), [x["url"] for x in config()["links"]]
+    if url is not None and url not in links:
+        return {"error": "Unknown link."}, 400
+    # due: the scheduler runs these, after any current check
+    state["checked"] = {**state["checked"], **dict.fromkeys(links if url is None else [url], 0)}
     return {}
 
 
@@ -530,10 +758,6 @@ def rescue_start():
     return {}
 
 
-def start_sync():
-    threading.Thread(target=sync, daemon=True).start()
-
-
 def schedule():
     while True:
         due = [x["url"] for x in config()["links"] if time.time() >= next_check(x)]
@@ -544,5 +768,7 @@ def schedule():
 
 if __name__ == "__main__":
     DATA.mkdir(parents=True, exist_ok=True)
+    # a restart shouldn't recheck every link at once
+    state["checked"] = {u: e["runs"][-1]["at"] for u, e in load(STATUS, {}).items() if e.get("runs")}
     threading.Thread(target=schedule, daemon=True).start()
     app.run(host="0.0.0.0", port=8000, threaded=True)

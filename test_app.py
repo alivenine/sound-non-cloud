@@ -24,7 +24,6 @@ assert c.post("/api/sync", data={"url": "x"}).status_code == 415
 assert app.pending([{"id": "1"}, {"id": "2"}]) == [{"id": "2"}]
 assert "-x" not in app.format_args(app.DEFAULTS)
 assert "mp3" in app.format_args({"format": "mp3", "original": False})
-app.start_sync = lambda: None
 url = "https://soundcloud.com/bob"
 good = {"links": [{"url": url, "format": "mp3", "max_minutes": 0},
                   {"url": "https://soundcloud.com/amy", "artist": True, "hours": 24},
@@ -43,6 +42,35 @@ assert c.post("/api/ytdlp", data="x").status_code == 415
 assert c.post("/api/rescue", json={"id": "--exec=rm"}).status_code == 400
 assert app.version_tuple("2026.12.01") == app.version_tuple("2026.12.1")
 assert app.likes_url(url + "/reposts") == url + "/likes"
+
+r = c.get("/api/tracks", headers={"Accept-Encoding": "gzip"})
+assert r.headers["Content-Encoding"] == "gzip"
+assert c.get("/api/tracks", headers={"If-None-Match": r.headers["ETag"]}).status_code == 304
+
+assert app.tidy("m.soundcloud.com/bob?ref=clipboard&utm_source=x") == "https://soundcloud.com/bob"
+assert app.tidy("https://www.soundcloud.com/bob/sets/mix?si=1#t") == "https://soundcloud.com/bob/sets/mix"
+import io
+real = app.urllib.request.urlopen
+class Redirect(io.BytesIO):
+    def geturl(self): return "https://m.soundcloud.com/amy?utm_campaign=social_sharing"
+app.urllib.request.urlopen = lambda *a, **k: Redirect()
+assert app.clean_link({"url": "https://on.soundcloud.com/abc", "artist": True})["url"] == "https://soundcloud.com/amy/tracks"
+class Mix(io.BytesIO):
+    def geturl(self): return "https://m.soundcloud.com/amy/sets/mix?si=1"
+app.urllib.request.urlopen = lambda *a, **k: Mix()
+assert app.clean_link({"url": "https://on.soundcloud.com/abc", "artist": True})["url"] == "https://soundcloud.com/amy/sets/mix"
+app.urllib.request.urlopen = real
+first = app.config()["links"][0]
+again = {"url": first["url"], "artist": first["url"].endswith("/tracks"), "name": "other", "format": "opus"}
+sent = [{**x, "artist": x["url"].endswith("/tracks")} for x in app.config()["links"]] + [again]
+assert c.post("/api/settings", json={"links": sent}).status_code == 200
+assert app.config()["links"][0] == first
+
+app.restart.clear()
+named = [{**x, "artist": x["url"].endswith("/tracks"), "name": "  My label " + "x" * 80} for x in app.config()["links"]]
+assert c.post("/api/settings", json={"links": named}).status_code == 200
+assert app.config()["links"][0]["name"].startswith("My label") and len(app.config()["links"][0]["name"]) == 60
+assert not app.restart.is_set()  # a rename alone leaves a running check be
 
 # settings saved by the first version still load, with their options
 app.CONFIG.write_text(json.dumps({"url": url + "/likes", "format": "m4a", "max_minutes": 15}))
@@ -77,9 +105,56 @@ class Fake:
                        "[soundcloud] Extracting URL: https://soundcloud.com/a/fine\n"]
     def wait(self): pass
     def terminate(self): pass
+    def poll(self): return 0
 app.restart.clear()
 app.record("https://soundcloud.com/a/fine", "old error")
 app.subprocess.Popen = Fake
 app.download([], app.DEFAULTS, "x")
-assert app.failed_tracks() == [{"url": "https://soundcloud.com/a/drm", "reason": "Copy-protected (DRM) by SoundCloud"}]
+assert app.failed_tracks() == [{"url": "https://soundcloud.com/a/drm", "kind": "drm", "reason": "Copy-protected (DRM) by SoundCloud"}]
+# per-link status: counts, history, removals and errors
+url = "https://soundcloud.com/amy/sets/mix"
+app.CONFIG.write_text(json.dumps({"links": [{"url": url}]}))
+track = lambda i: {"id": i, "url": "https://soundcloud.com/a/" + i}
+entries = [track("1"), track("8"), track("9")]
+app.flat = lambda u: {"id": 5, "title": "mix", "entries": entries}
+app.download = lambda *a: app.record("https://soundcloud.com/a/8", "Requested format is not available")
+app.restart.clear()
+app.state["running"] = False
+app.sync()
+# a preview-only song isn't retried right away, and another URL for it is still recognised
+tried = []
+app.download = lambda urls, *a: tried.extend(urls)
+app.sync()
+assert tried == ["https://soundcloud.com/a/9"], tried
+entries = [track("1"), {"id": "8", "url": "https://api-v2.soundcloud.com/tracks/8"}, track("9")]
+app.record("https://soundcloud.com/a/9", "boom")
+row = app.link_status()[0]
+assert (row["counts"]["saved"], row["counts"]["preview"], row["counts"]["waiting"]) == (1, 1, 0) and row["counts"]["other"] == 1, row
+entries = [track("1"), track("8")]
+app.sync()
+assert app.current_status()[url]["runs"][-1]["removed"] == 1
+def gone(u): raise RuntimeError("ERROR: [soundcloud:set] mix: HTTP Error 404")
+app.flat = gone
+app.sync()
+app.sync()
+row = app.link_status()[0]
+assert row["problem"].startswith("Failed 2 checks") and "404" in row["problem"] and row["counts"]["saved"] == 1, row
+assert len(c.get("/api/runs?url=" + url).json) == 4
+app.FAILED.write_text('{"u": "old style reason"}')
+assert app.failed_tracks() == [{"url": "u", "kind": "other", "reason": "old style reason"}]
+assert c.post("/api/sync", json={"url": "https://soundcloud.com/nobody"}).status_code == 400
+assert c.post("/api/sync", json={"url": url}).status_code == 200
+assert app.link_status()[0]["now"] == "Queued"
+# editing one link leaves the others' check times alone
+app.state["checked"] = {url: 5}
+assert c.post("/api/settings", json={"links": [{"url": url}, {"url": "https://soundcloud.com/bob"}]}).status_code == 200
+assert app.state["checked"] == {url: 5}
+app.restart.clear()
+kept = app.config()["links"]
+assert c.post("/api/settings", json={"links": kept + [{"url": "https://soundcloud.com/new"}]}).status_code == 200
+assert not app.restart.is_set()  # only adding a link leaves a running check alone
+assert c.post("/api/settings", json={"links": kept}).status_code == 200
+assert app.restart.is_set()
+assert c.post("/api/sync", json={}).status_code == 200
+assert app.state["checked"] == {url: 0, "https://soundcloud.com/bob/likes": 0}
 print("ok")
