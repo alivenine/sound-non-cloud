@@ -45,6 +45,7 @@ Open port 3205, paste links (accounts and playlists, or artists for all their up
 
   The token gives full access to your account: treat it like a password. Originals need the link's "original file" box ticked and the artist allowing downloads; WAV and AIFF are stored as FLAC (same audio, but it can hold tags and cover art). Songs already saved are not downloaded again.
 - `backup.sh`: tar + rclone upload, 90-day retention. Cron: `30 4 1,15 * *`
+- Safe file names (Activity page): renames songs so they copy cleanly to a Mac or PC.
 - Jellyfin: add the music folder as a Music library.
 - Navidrome: mount the music folder read-only as its music folder. Songs have title, artist, album and cover tags; the `.m3u8` playlists are imported (needs an admin user).
 - Tests run during the image build (`test_app.py`).

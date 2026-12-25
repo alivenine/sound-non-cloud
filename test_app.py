@@ -157,4 +157,16 @@ assert c.post("/api/settings", json={"links": kept}).status_code == 200
 assert app.restart.is_set()
 assert c.post("/api/sync", json={}).status_code == 200
 assert app.state["checked"] == {url: 0, "https://soundcloud.com/bob/likes": 0}
+assert app.plain("PREMIERE\uff1a Mefjus \U0001f525 [1].m4a") == "PREMIERE- Mefjus [1].m4a"
+assert app.plain("\u200e - \u0e17\u0e33\u0e43\u0e2b\u0e49 [2].info.json") == "- \u0e17\u0e33\u0e43\u0e2b\u0e49 [2].info.json"
+for folder in ("Mix\uff1f", "mix-"):
+    (app.MUSIC / folder).mkdir()
+    (app.MUSIC / folder / f"{folder} [9].m4a").write_bytes(b"x")
+assert c.post("/api/settings", json={"links": kept, "safe_names": True}).status_code == 200
+assert sorted(p.name for p in app.MUSIC.glob("[Mm]ix-/*")) == ["Mix- [9].m4a", "mix- [9].m4a"]
+assert [d.name for d in app.MUSIC.glob("[Mm]ix-")] == ["Mix-"] and app.dirname("MIX-") == "Mix-"
+assert c.post("/api/settings", json={"links": kept}).status_code == 200 and app.config()["safe_names"]
+(app.MUSIC / ".dot [7].m4a").write_bytes(b"x")
+app.make_names_safe()
+assert (app.MUSIC / "dot [7].m4a").exists()
 print("ok")

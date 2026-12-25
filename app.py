@@ -1,4 +1,4 @@
-import functools, gzip, json, os, re, shutil, subprocess, threading, time, urllib.request
+import functools, gzip, json, os, re, shutil, subprocess, threading, time, unicodedata, urllib.request
 from pathlib import Path
 from flask import Flask, abort, request, send_from_directory
 
@@ -52,7 +52,7 @@ def config():
     # older settings were plain URLs sharing one set of options
     shared = {k: raw.get(k, v) for k, v in DEFAULTS.items()}
     return {"links": [{**shared, "url": x} if isinstance(x, str) else {**DEFAULTS, **x} for x in links],
-            "notify": raw.get("notify", "")}
+            "notify": raw.get("notify", ""), "safe_names": raw.get("safe_names") is True}
 
 
 def tidy(raw):
@@ -194,7 +194,7 @@ def download(urls, c, folder, extra=()):
          "--parse-metadata", "%(album,title)s:%(meta_album)s",
          "--parse-metadata", "%(album_artist,artist,uploader)s:%(meta_album_artist)s",
          "--write-info-json", "--write-thumbnail", "--sleep-requests", "1",
-         "-o", str(MUSIC / folder / "%(uploader).80B - %(title).120B [%(id)s].%(ext)s"),
+         "-o", str(MUSIC / dirname(folder) / "%(uploader).80B - %(title).120B [%(id)s].%(ext)s"),
          "-a", str(DATA / "batch.txt")],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     current = p
@@ -231,6 +231,58 @@ def notify(url, message):
 
 def safe_name(title):
     return re.sub(r'[/\\%<>:"|?*\x00-\x1f]', "_", title or "").strip(" .")[:80] or "playlist"
+
+
+# full-width stand-ins (yt-dlp writes these for : ? | and so on) back to plain characters
+LOOKALIKE = {**{0xFF01 + i: 0x21 + i for i in range(94)}, ord("\u29f8"): "-", ord("\u29f9"): "-"}
+
+
+def plain(name):
+    """A name that copies anywhere. Letters of every language stay; no NFKC, it splits Thai vowels."""
+    out, marks = [], 0
+    for ch in unicodedata.normalize("NFC", name).translate(LOOKALIKE):
+        kind = unicodedata.category(ch)
+        marks = marks + 1 if kind[0] == "M" else 0
+        # control and invisible characters, emoji and symbols, and "glitch text" mark piles
+        if kind in ("Cc", "Cf", "Co", "Cn", "Cs", "So") or "\ufe00" <= ch <= "\ufe0f" or marks > 3:
+            continue
+        out.append("-" if ch in '\\/:*?"<>|' else ch)
+    return " ".join("".join(out).split()).strip(" .")
+
+
+def dirname(folder):
+    if not config()["safe_names"]:
+        return folder
+    name = plain(folder) or "Other"
+    # a Mac treats "Name" and "name" as one folder, so reuse the one already there
+    there = sorted(d.name for d in MUSIC.iterdir() if d.is_dir() and d.name.casefold() == name.casefold())
+    return there[0] if there else name
+
+
+def make_names_safe():
+    """Rename saved files when the switch is on; data/renamed.log keeps old and new names."""
+    if not config()["safe_names"] or not MUSIC.exists():
+        return
+    folders, done = {}, []
+    for d in sorted(p for p in MUSIC.iterdir() if p.is_dir()):
+        name = plain(d.name) or "Other"
+        folders[d.name] = folders.setdefault(name.casefold(), name)
+    for f in sorted(p for p in MUSIC.rglob("*") if p.is_file()):
+        if f.name.startswith("._") or f.name == ".DS_Store" or f.suffix in (".part", ".ytdl"):
+            continue
+        parts = f.relative_to(MUSIC).parts
+        new = MUSIC.joinpath(*[folders.get(x, x) for x in parts[:-1]], plain(f.name))
+        if new != f and not new.exists():
+            new.parent.mkdir(exist_ok=True)
+            f.rename(new)
+            done.append(f"{f.relative_to(MUSIC)}\t{new.relative_to(MUSIC)}\n")
+    for d in MUSIC.iterdir():
+        if d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
+    if done:
+        with (DATA / "renamed.log").open("a") as out:
+            out.writelines(done)
+        log(f"Renamed {len(done)} files to safe names.")
 
 
 def read_account(c, account, lists):
@@ -302,6 +354,7 @@ def organize(homes):
     for f in list(MUSIC.rglob("*.info.json")):
         data = info(f, f.stat().st_mtime_ns)
         folder = "From YouTube" if data["extractor_key"] == "Youtube" else homes.get(str(data["id"]))
+        folder = folder and dirname(folder)
         if not folder or f.parent == MUSIC / folder:
             continue
         stem = f.name.removesuffix(".info.json")
@@ -317,7 +370,8 @@ def write_playlists():
     for key, pl in load(LISTS, {}).items():
         lines = [files[i] for i in pl["ids"] if i in files]
         if lines:
-            (MUSIC / f"{safe_name(pl['title'])} [{key}].m3u8").write_text("#EXTM3U\n" + "\n".join(lines) + "\n")
+            name = f"{safe_name(pl['title'])} [{key}].m3u8"
+            (MUSIC / (plain(name) if config()["safe_names"] else name)).write_text("#EXTM3U\n" + "\n".join(lines) + "\n")
 
 
 def read_durations(seen):
@@ -428,6 +482,7 @@ def sync(only=None):
             for p in plan:
                 finish_run(p["url"], p)
             state["result"] = "Nothing new."
+        make_names_safe()
         write_playlists()
     except Exception as e:
         state["result"] = "Check failed. See the log."
@@ -450,6 +505,7 @@ def rescue(video):
         MUSIC.mkdir(parents=True, exist_ok=True)
         # -x: YouTube audio arrives as .webm, which can't hold cover art
         download([f"https://www.youtube.com/watch?v={video}"], DEFAULTS, "From YouTube", ["-x"])
+        make_names_safe()
         state["result"] = "Couldn't get that one. See the log." if pending([{"id": video}]) else "Saved from YouTube."
     finally:
         state.update(running=False)
@@ -713,7 +769,16 @@ def settings():
     bare = lambda x: {k: v for k, v in x.items() if k != "name"}  # renaming must not restart a check
     same = [x["url"] for x in before if bare(x) in map(bare, links)]
     LIKES.write_text(json.dumps(likes_by_account()))  # convert the old format before links change
-    CONFIG.write_text(json.dumps({"links": links, "notify": hook}))
+    was = config()["safe_names"]
+    safe = body.get("safe_names", was) is True
+    CONFIG.write_text(json.dumps({"links": links, "notify": hook, "safe_names": safe}))
+    # just switched on: rename now, unless a check is running (it renames when it ends)
+    if safe and not was and lock.acquire(blocking=False):
+        try:
+            make_names_safe()
+            write_playlists()
+        finally:
+            lock.release()
     # only new or edited links are due again
     state["checked"] = {u: t for u, t in state["checked"].items() if u in same}
     if len(same) < len(before):  # edited or removed: stop the running check, the scheduler starts it over

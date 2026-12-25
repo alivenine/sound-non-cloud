@@ -188,6 +188,9 @@ audio{width:100%;height:2.5rem;display:block}  /* Firefox otherwise gives it a t
       <section class="panel"><h3>Alerts</h3>
         <form id="alerts" class="stack" style="gap:var(--gap)"><label class="field">Tell me when songs disappear<input name="notify" type="url" placeholder="https://ntfy.sh/your-topic"></label><button>Save</button></form>
         <small>Discord webhook or ntfy link, optional.</small></section>
+      <section class="panel"><h3>File names</h3>
+        <label class="check"><input type="checkbox" id="safenames"> <span>Safe file names, for copying to a Mac or PC</span></label>
+        <small>Renames saved songs too. Turning it off keeps the new names.</small></section>
       <section class="panel"><h3>Downloader</h3><small id="ver" role="status">yt-dlp fetches the songs.</small>
         <button id="vcheck">Check for update</button><button class="main" id="vupdate" hidden>Update</button>
         <small id="token"></small></section>
@@ -445,6 +448,7 @@ async function poll() {
   if (changed("menu", [s.links, groups])) drawGroups();
   if (first) {
     $("alerts").elements.notify.value = s.notify;
+    $("safenames").checked = s.safe_names;
     $("token").textContent = s.token ? "Signed in with your token." : "Private and Go+ tracks need SC_TOKEN set on the server.";
     for (const e of document.querySelectorAll(".needtoken")) e.hidden = s.token;
     if (!s.links.length) location.hash = "links";
@@ -514,6 +518,11 @@ $("closedetail").onclick = closeDetail;
 $("check").onclick = () => post("/api/sync", {});
 $("lq").oninput = drawLinks;
 for (const b of document.querySelectorAll("[data-f]")) b.onclick = () => { filter = b.dataset.f; drawLinks(); };
+$("safenames").onchange = async e => {
+  e.target.disabled = true;
+  await post("/api/settings", {links: state.links.map(asLink), notify: state.notify, safe_names: e.target.checked});
+  e.target.disabled = false;
+};
 $("alerts").onsubmit = async e => { e.preventDefault(); if (await saveSettings(state.links, e.target.elements.notify.value)) e.submitter.textContent = "Saved"; };
 $("alerts").oninput = () => $("alerts").querySelector("button").textContent = "Save";
 $("find").onsubmit = async e => {
