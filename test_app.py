@@ -169,4 +169,5 @@ assert c.post("/api/settings", json={"links": kept}).status_code == 200 and app.
 (app.MUSIC / ".dot [7].m4a").write_bytes(b"x")
 app.make_names_safe()
 assert (app.MUSIC / "dot [7].m4a").exists()
+assert app.clean_link({"url": "https://soundcloud.com/amy/tracks"})["url"] == "https://soundcloud.com/amy/tracks"
 print("ok")

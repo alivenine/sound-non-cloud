@@ -155,11 +155,13 @@ audio{width:100%;height:2.5rem;display:block}  /* Firefox otherwise gives it a t
       <dl id="dcounts"></dl>
       <div class="row"><button class="main" id="dcheck">Check now</button><button id="dsongs">Show songs</button></div>
       <form id="dform" class="stack" style="gap:.75rem">
+        <p class="soft" id="dposted" hidden>Saves only the songs this artist posted, not their likes or playlists.</p>
         <label class="field">Name<input name="label" maxlength="60" placeholder="Optional, your own name for it"></label>
         <label class="field">Check for new songs<select name="hours"><option value="0.5">Every 30 minutes</option><option value="1">Every hour</option><option value="6">Every 6 hours</option><option value="12">Every 12 hours</option><option value="24">Once a day</option></select></label>
         <label class="field">Save songs as<select name="format"><option value="original">Original (best)</option><option value="mp3">MP3</option><option value="m4a">M4A</option><option value="opus">Opus</option></select></label>
         <label class="field">Skip songs over (minutes, 0 = none)<input name="max_minutes" type="number" min="0" max="1000" required></label>
         <fieldset class="sources"><legend>Save from this account</legend>
+          <small>Not the songs this account posted. For those, add the link again as an artist.</small>
           <label class="check"><input type="checkbox" value="likes"> Liked tracks</label>
           <label class="check"><input type="checkbox" value="playlists"> Playlists (mine and liked)</label>
           <label class="check"><input type="checkbox" value="reposts"> Reposts</label>
@@ -213,7 +215,7 @@ audio{width:100%;height:2.5rem;display:block}  /* Firefox otherwise gives it a t
     <h2>Add links</h2>
     <label class="field">SoundCloud links, one per line<textarea name="urls" rows="3" required placeholder="https://soundcloud.com/name"></textarea></label>
     <div id="names" class="stack" style="gap:.75rem" hidden></div>
-    <label class="field">For profile links, save<select name="artist"><option value="1">All their songs</option><option value="">Their likes and playlists</option></select></label>
+    <label class="field">For profile links, save<select name="artist"><option value="1">Only songs they posted (artist)</option><option value="">Their likes and playlists (account)</option></select></label>
     <div id="addopts" class="stack" style="gap:.75rem"></div>
     <small>Playlists are detected. The settings below apply to every link above.</small>
     <div class="row actions"><button type="button" id="addcancel">Cancel</button><button class="main">Add</button></div>
@@ -240,7 +242,7 @@ const stamp = s => new Date(s * 1000).toLocaleString([], {month: "short", day: "
 const slug = url => url.replace("https://soundcloud.com/", "").replace(/\/(likes|tracks)$/, "");
 const linkName = url => state.links.find(l => l.url === url)?.name || slug(url);
 const fullStamp = s => new Date(s * 1000).toLocaleString([], {year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
-const kindOf = url => url.endsWith("/tracks") ? "All songs" : url.includes("/sets/") ? "Playlist" : "Account";
+const kindOf = url => url.endsWith("/tracks") ? "Artist" : url.includes("/sets/") ? "Playlist" : "Account";
 const json = async url => (await fetch(url)).json();
 const wide = matchMedia("(min-width:56rem)");
 let tracks = [], shown = [], current, onlyGone = false, groups = [], page = 1, view = localStorage.view || "grid";
@@ -389,6 +391,7 @@ const getOptions = form => ({name: form.elements.label.value, hours: Number(form
 function fillForm(item) {
   setOptions($("dform"), item);
   $("dform").querySelector(".sources").hidden = kindOf(item.url) !== "Account";
+  $("dposted").hidden = kindOf(item.url) !== "Artist";
   $("dsave").hidden = true;
 }
 async function drawDetail() {

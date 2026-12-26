@@ -734,7 +734,7 @@ def clean_link(item):
         url = ""
     try:
         # decided here: a share link only shows it is a playlist once opened
-        artist = item.get("artist") and "/sets/" not in url
+        artist = item.get("artist", url.endswith("/tracks")) and "/sets/" not in url  # no flag: keep it as it is
         url = likes_url(url).removesuffix("likes") + "tracks" if artist else link(url)
     except ValueError:
         raise ValueError(f"{url[:80]} isn't a profile or playlist link. Single songs can't be added.")
