@@ -258,12 +258,17 @@ def finish_run(url, info_):
     # reading the library walks the whole disk, too slow to do for every quiet link
     titles = {t["id"]: f"{t['title']} by {t['artist']}" for t in library()} if saved or info_["removed"] else {}
     failed = len(pending(new, opts["max_minutes"]))
+    entry = load(STATUS, {}).get(url, {})
+    # outlives the 20 kept checks; a song that comes back leaves the list
+    gone = {**entry.get("gone", {}),
+            **{i: {"at": time.time(), "url": entry.get("tracks", {}).get(i)} for i in info_["removed"]}}
     add_run(url, {"ok": True, "warnings": info_["warnings"], "added": info_["added"],
                   "saved": len(saved), "saved_titles": [titles[i] for i in saved if i in titles][:20],
                   "removed": len(info_["removed"]),
                   "removed_titles": [titles[i] for i in info_["removed"] if i in titles][:20],
                   "failed": failed, "long": len(pending(new)) - failed},
-            tracks=info_["tracks"], sources=opts["sources"])
+            tracks=info_["tracks"], sources=opts["sources"],
+            gone={i: g for i, g in gone.items() if i not in info_["tracks"]})
 
 
 def save_streamed(songs):
@@ -837,6 +842,13 @@ def link_status():
 @app.get("/api/runs")
 def link_runs():
     return current_status().get(request.args.get("url"), {}).get("runs", [])[::-1]
+
+
+@app.get("/api/gone")
+def link_gone():
+    """Songs that left this link, newest first."""
+    gone = load(STATUS, {}).get(request.args.get("url"), {}).get("gone", {})
+    return sorted(({"id": i, **g} for i, g in gone.items()), key=lambda g: -g["at"])
 
 
 @app.get("/api/failed")

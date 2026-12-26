@@ -134,13 +134,21 @@ assert (row["counts"]["saved"], row["counts"]["preview"], row["counts"]["waiting
 entries = [track("1"), track("8")]
 app.sync()
 assert app.current_status()[url]["runs"][-1]["removed"] == 1
+gone_now = c.get("/api/gone?url=" + url).json
+assert len(gone_now) == 1 and gone_now[0]["at"] and gone_now[0]["id"] not in ("1", "8"), gone_now
+back, entries = gone_now[0]["id"], entries + [track(gone_now[0]["id"])]
+app.sync()
+assert c.get("/api/gone?url=" + url).json == []  # it came back
+entries = [track("1"), track("8")]
+app.sync()
+assert [g["id"] for g in c.get("/api/gone?url=" + url).json] == [back]
 def gone(u): raise RuntimeError("ERROR: [soundcloud:set] mix: HTTP Error 404")
 app.flat = gone
 app.sync()
 app.sync()
 row = app.link_status()[0]
 assert row["problem"].startswith("Failed 2 checks") and "404" in row["problem"] and row["counts"]["saved"] == 1, row
-assert len(c.get("/api/runs?url=" + url).json) == 4
+assert len(c.get("/api/runs?url=" + url).json) == 6
 app.FAILED.write_text('{"u": "old style reason"}')
 assert app.failed_tracks() == [{"url": "u", "kind": "other", "reason": "old style reason"}]
 assert c.post("/api/sync", json={"url": "https://soundcloud.com/nobody"}).status_code == 400
