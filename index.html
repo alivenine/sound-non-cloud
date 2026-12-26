@@ -191,7 +191,7 @@ audio{width:100%;height:2.5rem;display:block}  /* Firefox otherwise gives it a t
         <small id="streamed" hidden></small><button id="originals" hidden>Get originals</button></section>
       <section class="panel"><h3>Alerts</h3>
         <form id="alerts" class="stack" style="gap:var(--gap)"><label class="field">Send alerts to<input name="notify" type="url" placeholder="https://ntfy.sh/your-topic"></label><button>Save</button></form>
-        <small>When songs disappear or your sign-in expires. ntfy link or Discord webhook. Anyone who knows an ntfy.sh topic can read it, so pick a hard-to-guess name.</small></section>
+        <small>When songs disappear, or originals are waiting for a new sign-in. ntfy link or Discord webhook. Anyone who knows an ntfy.sh topic can read it, so pick a hard-to-guess name.</small></section>
       <section class="panel"><h3>File names</h3>
         <label class="check"><input type="checkbox" id="safenames"> <span>Safe file names, for copying to a Mac or PC</span></label>
         <small>Renames saved songs too. Turning it off keeps the new names.</small></section>
@@ -448,8 +448,8 @@ function showToken(s) {
     none: ["Not signed in. Originals, private and Go+ songs need SC_TOKEN in the .env file.", false],
     unknown: [`Not checked yet.${when && ` Token expires ${when}.`}`, false],
     ok: [`Working.${when && ` Token expires ${when}.`}`, false],
-    expiring: [`Expires soon, ${when}.${fix}`, true],
-    bad: [`Expired or signed out. Songs are saved as stream copies, not originals.${fix}`, true],
+    bad: s.streamed ? [`Expired or signed out.${fix}`, true]
+      : ["Expired or signed out. Songs are saved as stream copies, and any with an original are listed here.", false],
   }[s.token_status];
   if ($("token").textContent !== text) $("token").textContent = text;  // unchanged text is not announced again
   $("token").className = bad ? "alert" : "soft";

@@ -127,8 +127,6 @@ def token_status():
     expires = token_expiry()
     if signin["rejected"] or (expires and expires <= time.time()):
         return "bad"
-    if expires and expires - time.time() < 3 * 3600:
-        return "expiring"
     return "unknown" if signin["rejected"] is None else "ok"
 
 
@@ -151,30 +149,29 @@ def note_signin(url, result):
     wake.set()
 
 
+def missed():
+    """Saved songs whose original is waiting for a working sign-in."""
+    return len(load(STREAMED, {}).keys() & done_ids())
+
+
 def check_token():
-    """Send each token's warning and failure alert once."""
-    status = token_status()
-    if status not in ("expiring", "bad"):
+    """One alert per token, and only when a new one would get something."""
+    if token_status() != "bad" or state["running"]:  # mid-check the count is still growing
         return
     mark = hashlib.sha256(TOKEN.encode()).hexdigest()[:16]
-    saved = load(ALERTS, {})
-    sent = saved.get("sent", []) if saved.get("token") == mark else []
-    if status in sent:
+    count = missed()
+    if not count or load(ALERTS, {}).get("token") == mark:
         return
-    fix = "Put a new oauth_token in SC_TOKEN in .env, then run: docker compose up -d"
-    if status == "expiring":
-        when = time.strftime("%d %b %H:%M", time.localtime(token_expiry()))
-        message = f"sound-non-cloud: your SoundCloud token expires {when}. {fix}"
-    else:
-        message = ("sound-non-cloud: your SoundCloud token stopped working (expired or signed out). Until you "
-                   f"replace it, new songs are saved as stream copies, not originals. {fix}")
+    message = (f"sound-non-cloud: {count} song(s) saved as stream copies because your SoundCloud sign-in expired. "
+               "To get the originals, put a new oauth_token in SC_TOKEN in .env, run docker compose up -d, "
+               "then press Get originals on the Activity page.")
     if notify(config()["notify"], message):  # not sent (or no link yet): try again next time
-        ALERTS.write_text(json.dumps({"token": mark, "sent": sent + [status]}))
+        ALERTS.write_text(json.dumps({"token": mark}))
 
 
 def watch_token():
     links = config()["links"]
-    if token_status() in ("unknown", "expiring") and links:  # a new token: ask now, not at the next link check
+    if token_status() == "unknown" and links:  # a new token: ask now, not at the next link check
         url = links[0]["url"]
         note_signin(url, subprocess.run(["yt-dlp", *AUTH, "--flat-playlist", "--playlist-end", "1", "-J", url],
                                         capture_output=True, text=True))
@@ -742,7 +739,7 @@ def get_state():
     c = config()
     return {**state, **c, "next": min(map(next_check, c["links"]), default=0), "token": token_works(),
             "token_status": token_status(), "token_expires": token_expiry(),
-            "streamed": len(load(STREAMED, {}).keys() & done_ids())}
+            "streamed": missed()}
 
 
 @app.after_request

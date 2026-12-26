@@ -197,25 +197,32 @@ app.note_signin("ytsearch5:x", ran(""))
 assert app.token_status() == "unknown"
 app.note_signin("https://soundcloud.com/a/likes", ran(""))
 assert app.token_status() == "ok"
-app.config, real_config = lambda: {"notify": "", "links": [], "safe_names": False}, app.config
+app.config, real_config = lambda: {"notify": hook, "links": [], "safe_names": False}, app.config
 app.note_signin("https://soundcloud.com/a/likes", ran("HTTP Error 400: Bad Request\n" + warn))
 assert app.token_status() == "bad" and app.hopeless(preview)
 app.check_token()
-assert not heard and not app.ALERTS.exists()  # no alert link yet: stays pending
+assert not heard  # expired, but nothing is waiting
+app.save_streamed({"1": "original", "never-saved": "original"})
+assert app.missed() == 1
+app.config = lambda: {"notify": "", "links": [], "safe_names": False}
+app.check_token()
+assert not app.ALERTS.exists()  # no alert link yet: stays pending
 app.config = lambda: {"notify": hook, "links": [], "safe_names": False}
+app.state["running"] = True
+app.check_token()
+assert not heard
+app.state["running"] = False
 app.check_token()
 app.check_token()
-assert len(heard) == 1 and "stopped working" in heard[0]
+assert len(heard) == 1 and "1 song(s)" in heard[0]
 assert app.TOKEN not in app.ALERTS.read_text() + heard[0]
+app.TOKEN = jwt(1)  # the next token, expired by date
 app.signin["rejected"] = False
-app.TOKEN = jwt(time.time() + 3600)
 app.check_token()
 app.check_token()
-assert app.token_status() == "expiring" and len(heard) == 2 and "expires" in heard[1]
-app.TOKEN = jwt(1)
-assert app.token_status() == "bad" and app.hopeless(preview)
-app.check_token()
-assert len(heard) == 3
+assert app.token_status() == "bad" and app.hopeless(preview) and len(heard) == 2
+app.STREAMED.unlink()
+
 # songs saved signed out are remembered, then swapped for the original once signed in
 real_popen, real_run = app.subprocess.Popen, app.subprocess.run
 out = ["[soundcloud] 71: Downloading original download format info JSON\n",
