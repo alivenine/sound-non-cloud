@@ -117,6 +117,7 @@ app.CONFIG.write_text(json.dumps({"links": [{"url": url}]}))
 track = lambda i: {"id": i, "url": "https://soundcloud.com/a/" + i}
 entries = [track("1"), track("8"), track("9")]
 app.flat = lambda u: {"id": 5, "title": "mix", "entries": entries}
+real_download = app.download
 app.download = lambda *a: app.record("https://soundcloud.com/a/8", "Requested format is not available")
 app.restart.clear()
 app.state["running"] = False
@@ -170,4 +171,107 @@ assert c.post("/api/settings", json={"links": kept}).status_code == 200 and app.
 app.make_names_safe()
 assert (app.MUSIC / "dot [7].m4a").exists()
 assert app.clean_link({"url": "https://soundcloud.com/amy/tracks"})["url"] == "https://soundcloud.com/amy/tracks"
+# token monitor: expiry, rejection, one alert each, delivered to a local listener
+import base64, http.server, threading, time, types
+jwt = lambda exp: "h." + base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=") + ".s"
+heard = []
+class Hook(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        heard.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Hook)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+hook = f"http://127.0.0.1:{server.server_port}/topic"
+preview = ["Requested format is not available", time.time()]
+app.TOKEN = "2-123-abc"
+assert app.token_expiry() is None and app.token_status() == "unknown" and not app.hopeless(preview)
+app.TOKEN = jwt(time.time() + 86400)
+ran = lambda err, code=0: types.SimpleNamespace(stderr=err, returncode=code)
+warn = "WARNING: Provided authorization token is invalid. Continuing as guest"
+app.note_signin("https://soundcloud.com/a/likes", ran("Unable to download webpage: timed out\n" + warn))
+assert app.token_status() == "unknown"  # a network failure proves nothing
+app.note_signin("ytsearch5:x", ran(""))
+assert app.token_status() == "unknown"
+app.note_signin("https://soundcloud.com/a/likes", ran(""))
+assert app.token_status() == "ok"
+app.config, real_config = lambda: {"notify": "", "links": [], "safe_names": False}, app.config
+app.note_signin("https://soundcloud.com/a/likes", ran("HTTP Error 400: Bad Request\n" + warn))
+assert app.token_status() == "bad" and app.hopeless(preview)
+app.check_token()
+assert not heard and not app.ALERTS.exists()  # no alert link yet: stays pending
+app.config = lambda: {"notify": hook, "links": [], "safe_names": False}
+app.check_token()
+app.check_token()
+assert len(heard) == 1 and "stopped working" in heard[0]
+assert app.TOKEN not in app.ALERTS.read_text() + heard[0]
+app.signin["rejected"] = False
+app.TOKEN = jwt(time.time() + 3600)
+app.check_token()
+app.check_token()
+assert app.token_status() == "expiring" and len(heard) == 2 and "expires" in heard[1]
+app.TOKEN = jwt(1)
+assert app.token_status() == "bad" and app.hopeless(preview)
+app.check_token()
+assert len(heard) == 3
+# songs saved signed out are remembered, then swapped for the original once signed in
+real_popen, real_run = app.subprocess.Popen, app.subprocess.run
+out = ["[soundcloud] 71: Downloading original download format info JSON\n",
+       "WARNING: [soundcloud] Original download format is only available for registered users.\n",
+       "[soundcloud] 72: Downloading hls_aac format info JSON\n"]
+app.subprocess.Popen = lambda *a, **k: types.SimpleNamespace(stdout=out, wait=lambda: 0, poll=lambda: 0, terminate=lambda: None)
+app.restart.clear()
+app.download = real_download
+app.download(["u"], {**app.DEFAULTS, "original": False}, "swap")
+assert not app.STREAMED.exists()
+app.download(["u"], {**app.DEFAULTS, "original": True}, "swap")
+assert app.load(app.STREAMED, {}) == {"71": "original"}
+app.subprocess.Popen = real_popen
+swap = app.MUSIC / "swap"
+swap.mkdir()
+def saved(i):
+    (swap / f"s [{i}].info.json").write_text(json.dumps({"id": i, "title": i, "duration": 100, "webpage_url": "https://soundcloud.com/a/" + i}))
+    (swap / f"s [{i}].m4a").write_bytes(b"old")
+    os.utime(swap / f"s [{i}].info.json", (1000, 1000))
+for i in ("71", "73", "74", "75"):
+    saved(i)
+length = "100"
+def fake_run(cmd, **k):
+    if cmd[0] == "ffprobe":
+        return types.SimpleNamespace(stdout=length, stderr="", returncode=0)
+    assert cmd[cmd.index("-f") + 1] == "download"
+    no = "ERROR: [soundcloud] 1: Requested format is not available"
+    if cmd[-1].endswith("73"):
+        return ran(no, 1)
+    if cmd[-1].endswith("74"):
+        return ran("WARNING: HTTP Error 500\n" + no, 1)
+    tmp = app.DATA / "originals-tmp"
+    tmp.mkdir()
+    (tmp / "new.flac").write_bytes(b"new")
+    (tmp / "new.info.json").write_text(json.dumps({"id": cmd[-1][-2:], "title": "x", "format_id": "download"}))
+    return ran("")
+app.subprocess.run = fake_run
+app.TOKEN = jwt(time.time() + 86400)
+app.signin["rejected"] = False
+app.save_streamed({"71": "original", "73": "original", "74": "original", "gone": "original"})
+app.originals()
+assert app.state["result"].startswith("Got 1 originals. 2 not on offer. 1 left"), (app.state["result"], app.state["log"])
+assert app.load(app.STREAMED, {}) == {"74": "original"}  # a network error is tried again
+assert (swap / "s [71].flac").read_bytes() == b"new" and not (swap / "s [71].m4a").exists()
+assert (swap / "s [71].info.json").stat().st_mtime == 1000
+assert (swap / "s [73].m4a").exists() and (swap / "s [74].m4a").exists() and not list(swap.glob("*.part"))
+length = "30"
+song = next(t for t in app.library() if t["id"] == "75")
+assert app.fetch_original(song, "original") == "none" and (swap / "s [75].m4a").read_bytes() == b"old"
+app.subprocess.run = lambda *a, **k: ran("HTTP Error 400: Bad Request\n" + warn, 1)
+app.originals()
+assert app.token_status() == "bad" and app.load(app.STREAMED, {}) == {"74": "original"}  # rejected: nothing is lost
+app.TOKEN = ""
+assert c.post("/api/originals", json={}).status_code == 400
+assert c.post("/api/originals", data="x").status_code == 415
+app.subprocess.run = real_run
+app.TOKEN, app.config = "", real_config
+server.shutdown()
 print("ok")

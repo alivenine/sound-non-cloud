@@ -166,7 +166,7 @@ audio{width:100%;height:2.5rem;display:block}  /* Firefox otherwise gives it a t
           <label class="check"><input type="checkbox" value="playlists"> Playlists (mine and liked)</label>
           <label class="check"><input type="checkbox" value="reposts"> Reposts</label>
         </fieldset>
-        <label class="check"><input type="checkbox" name="original"> <span>Get the artist's original file when allowed<small class="needtoken" hidden> Needs SC_TOKEN on the server, or you get the stream copy.</small></span></label>
+        <label class="check"><input type="checkbox" name="original"> <span>Get the artist's original file when allowed<small class="needtoken" hidden> Needs a working SoundCloud sign-in (see Activity), or you get the stream copy.</small></span></label>
         <button class="main" id="dsave" hidden>Save</button>
       </form>
       <h3>Past checks</h3><ul id="runs"></ul>
@@ -187,15 +187,16 @@ audio{width:100%;height:2.5rem;display:block}  /* Firefox otherwise gives it a t
       <section class="panel"><h3>Find a lost song</h3>
         <form id="find" class="stack" style="gap:var(--gap)"><input name="q" required aria-label="Title and artist, or the old SoundCloud link" placeholder="Title and artist"><button>Search YouTube</button></form>
         <ul id="found"></ul></section>
+      <section class="panel"><h3>SoundCloud sign-in</h3><div id="token" role="status"></div>
+        <small id="streamed" hidden></small><button id="originals" hidden>Get originals</button></section>
       <section class="panel"><h3>Alerts</h3>
-        <form id="alerts" class="stack" style="gap:var(--gap)"><label class="field">Tell me when songs disappear<input name="notify" type="url" placeholder="https://ntfy.sh/your-topic"></label><button>Save</button></form>
-        <small>Discord webhook or ntfy link, optional.</small></section>
+        <form id="alerts" class="stack" style="gap:var(--gap)"><label class="field">Send alerts to<input name="notify" type="url" placeholder="https://ntfy.sh/your-topic"></label><button>Save</button></form>
+        <small>When songs disappear or your sign-in expires. ntfy link or Discord webhook. Anyone who knows an ntfy.sh topic can read it, so pick a hard-to-guess name.</small></section>
       <section class="panel"><h3>File names</h3>
         <label class="check"><input type="checkbox" id="safenames"> <span>Safe file names, for copying to a Mac or PC</span></label>
         <small>Renames saved songs too. Turning it off keeps the new names.</small></section>
       <section class="panel"><h3>Downloader</h3><small id="ver" role="status">yt-dlp fetches the songs.</small>
-        <button id="vcheck">Check for update</button><button class="main" id="vupdate" hidden>Update</button>
-        <small id="token"></small></section>
+        <button id="vcheck">Check for update</button><button class="main" id="vupdate" hidden>Update</button></section>
     </div>
   </div>
 </main>
@@ -440,6 +441,23 @@ function drawFailed() {
       }})]));
   }));
 }
+function showToken(s) {
+  const when = s.token_expires ? stamp(s.token_expires) : "";
+  const fix = " Put a new oauth_token in SC_TOKEN in the .env file, then run: docker compose up -d";
+  const [text, bad] = {
+    none: ["Not signed in. Originals, private and Go+ songs need SC_TOKEN in the .env file.", false],
+    unknown: [`Not checked yet.${when && ` Token expires ${when}.`}`, false],
+    ok: [`Working.${when && ` Token expires ${when}.`}`, false],
+    expiring: [`Expires soon, ${when}.${fix}`, true],
+    bad: [`Expired or signed out. Songs are saved as stream copies, not originals.${fix}`, true],
+  }[s.token_status];
+  if ($("token").textContent !== text) $("token").textContent = text;  // unchanged text is not announced again
+  $("token").className = bad ? "alert" : "soft";
+  for (const e of document.querySelectorAll(".needtoken")) e.hidden = s.token;
+  $("streamed").hidden = $("originals").hidden = !s.streamed;
+  $("streamed").textContent = `${plural(s.streamed, "song")} saved as a stream copy while signed out, though the artist offers the original.`;
+  $("originals").disabled = s.running || !s.token;
+}
 async function poll() {
   const s = await json("/api/state");
   const key = `${s.running} ${s.last}`;
@@ -452,10 +470,9 @@ async function poll() {
   if (first) {
     $("alerts").elements.notify.value = s.notify;
     $("safenames").checked = s.safe_names;
-    $("token").textContent = s.token ? "Signed in with your token." : "Private and Go+ tracks need SC_TOKEN set on the server.";
-    for (const e of document.querySelectorAll(".needtoken")) e.hidden = s.token;
     if (!s.links.length) location.hash = "links";
   }
+  showToken(s);
   const who = s.link ? linkName(s.link) : "";
   const doing = s.running ? (s.total ? `Downloading ${Math.max(s.done, 1)} of ${s.total}` : `Reading ${who || "your links"}`) : "";
   $("status").textContent = doing || (s.last ? `${s.result} Checked ${stamp(s.last)}.` : "Waiting to check.");
@@ -548,6 +565,7 @@ async function checkVersion() {
   $("vupdate").hidden = !v.outdated;
 }
 $("vcheck").onclick = checkVersion;
+$("originals").onclick = () => post("/api/originals", {});
 $("vupdate").onclick = async () => {
   $("vupdate").disabled = true; $("ver").textContent = "Updating, about a minute…";
   const r = await fetch("/api/ytdlp", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
