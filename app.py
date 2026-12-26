@@ -1,4 +1,4 @@
-import functools, gzip, json, os, re, shutil, subprocess, threading, time, unicodedata, urllib.request
+import base64, functools, gzip, hashlib, json, os, re, shutil, subprocess, threading, time, unicodedata, urllib.request
 from pathlib import Path
 from flask import Flask, abort, request, send_from_directory
 
@@ -8,6 +8,8 @@ LISTS, SKIPPED = DATA / "playlists.json", DATA / "skipped.json"
 FAILED = DATA / "failed.json"  # track URL -> why it could not be saved
 HOMES = DATA / "folders.json"  # track id -> folder of the link it came from
 STATUS = DATA / "status.json"  # link URL -> its songs and past checks
+STREAMED = DATA / "streamed.json"  # song id -> format, saved signed out though the artist offers the original
+ALERTS = DATA / "token.json"  # which token alerts went out; holds a hash, never the token
 TOKEN = os.environ.get("SC_TOKEN", "")
 FORMATS = ("original", "mp3", "m4a", "opus")
 SOURCES = ("likes", "playlists", "reposts")
@@ -17,6 +19,11 @@ AUDIO = (".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aiff")
 DEFAULTS = {"hours": 6, "format": "original", "original": False, "max_minutes": 20,
             "sources": ["likes", "playlists"], "name": ""}
 AUTH = ["--username", "oauth", "--password", TOKEN] if TOKEN else []
+EMBED = ["--embed-metadata", "--embed-thumbnail",
+         # SoundCloud tracks rarely have an album; tag them as singles so players don't lump them together
+         "--parse-metadata", "%(album,title)s:%(meta_album)s",
+         "--parse-metadata", "%(album_artist,artist,uploader)s:%(meta_album_artist)s",
+         "--write-info-json", "--write-thumbnail", "--sleep-requests", "1"]
 app = Flask(__name__, static_folder=None)
 state = {"running": False, "log": [], "last": 0, "checked": {}, "done": 0, "total": 0, "result": "",
          "queue": [], "link": "", "base": 0, "size": 0}
@@ -24,6 +31,8 @@ warnings = []  # parts of the link being read that could not be read
 live = {}  # link URL -> {song id: URL}, for links read in the running check
 WEEK = 7 * 86400
 lock = threading.Lock()
+signin = {"rejected": None}  # what SoundCloud said last: True, False, or None when not asked yet
+wake = threading.Event()  # look at the token again now
 restart, current = threading.Event(), None  # set when settings change mid-check
 
 
@@ -103,8 +112,81 @@ def pending(tracks, max_minutes=0):
     return [e for e in tracks if str(e["id"]) not in have | long]
 
 
+def token_expiry():
+    """When the token runs out, if it is a kind that says so."""
+    try:
+        part = TOKEN.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["exp"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+def token_status():
+    if not TOKEN:
+        return "none"
+    expires = token_expiry()
+    if signin["rejected"] or (expires and expires <= time.time()):
+        return "bad"
+    return "unknown" if signin["rejected"] is None else "ok"
+
+
+def token_works():
+    return token_status() not in ("none", "bad")
+
+
+def note_signin(url, result):
+    """yt-dlp signs in on every run, so its warnings say whether the token still works."""
+    if not TOKEN or not url.startswith("https://soundcloud.com/"):
+        return
+    if "authorization token is invalid" in result.stderr:
+        if not re.search(r"HTTP Error 40[01]", result.stderr):
+            return  # it prints the same warning when the network fails
+        signin["rejected"] = True
+    elif not result.returncode:
+        signin["rejected"] = False
+    else:
+        return
+    wake.set()
+
+
+def missed():
+    """Saved songs whose original is waiting for a working sign-in."""
+    return len(load(STREAMED, {}).keys() & done_ids())
+
+
+def check_token():
+    """One alert per token, and only when a new one would get something."""
+    if token_status() != "bad" or state["running"]:  # mid-check the count is still growing
+        return
+    mark = hashlib.sha256(TOKEN.encode()).hexdigest()[:16]
+    count = missed()
+    if not count or load(ALERTS, {}).get("token") == mark:
+        return
+    message = (f"sound-non-cloud: {count} song(s) saved as stream copies because your SoundCloud sign-in expired. "
+               "To get the originals, put a new oauth_token in SC_TOKEN in .env, run docker compose up -d, "
+               "then press Get originals on the Activity page.")
+    if notify(config()["notify"], message):  # not sent (or no link yet): try again next time
+        ALERTS.write_text(json.dumps({"token": mark}))
+
+
+def watch_token():
+    links = config()["links"]
+    if token_status() == "unknown" and links:  # a new token: ask now, not at the next link check
+        url = links[0]["url"]
+        note_signin(url, subprocess.run(["yt-dlp", *AUTH, "--flat-playlist", "--playlist-end", "1", "-J", url],
+                                        capture_output=True, text=True))
+    while True:
+        try:
+            check_token()
+        except Exception as e:
+            log(f"Token check failed: {type(e).__name__}")
+        wake.wait(60)
+        wake.clear()
+
+
 def flat(url):
     r = subprocess.run(["yt-dlp", *AUTH, "--flat-playlist", "-J", url], capture_output=True, text=True)
+    note_signin(url, r)
     if r.returncode:
         raise RuntimeError(r.stderr[-1000:] or f"could not read {url}")
     return json.loads(r.stdout)
@@ -140,7 +222,7 @@ def hopeless(entry):
     """Failed for a reason that won't change soon; retrying every check would hammer SoundCloud."""
     reason, at = entry
     kind = why(reason)[0]
-    return kind != "other" and not (kind == "preview" and TOKEN) and time.time() - at < WEEK
+    return kind != "other" and not (kind == "preview" and token_works()) and time.time() - at < WEEK
 
 
 def error_text(e):
@@ -184,25 +266,31 @@ def finish_run(url, info_):
             tracks=info_["tracks"], sources=opts["sources"])
 
 
+def save_streamed(songs):
+    tmp = STREAMED.with_suffix(".tmp")
+    tmp.write_text(json.dumps(songs))
+    tmp.replace(STREAMED)
+
+
 def download(urls, c, folder, extra=()):
     global current
     (DATA / "batch.txt").write_text("\n".join(urls))
     p = subprocess.Popen(
         ["yt-dlp", *extra, *format_args(c), "-i", "--newline", "--no-progress",
-         "--download-archive", str(DATA / "done.txt"), "--embed-metadata", "--embed-thumbnail",
-         # SoundCloud tracks rarely have an album; tag them as singles so players don't lump them together
-         "--parse-metadata", "%(album,title)s:%(meta_album)s",
-         "--parse-metadata", "%(album_artist,artist,uploader)s:%(meta_album_artist)s",
-         "--write-info-json", "--write-thumbnail", "--sleep-requests", "1",
+         "--download-archive", str(DATA / "done.txt"), *EMBED,
          "-o", str(MUSIC / dirname(folder) / "%(uploader).80B - %(title).120B [%(id)s].%(ext)s"),
          "-a", str(DATA / "batch.txt")],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     current = p
     if restart.is_set():
         p.terminate()
-    url = reason = None
+    url = reason = track = None
     for line in p.stdout:
         log(line)
+        if m := re.match(r"\[soundcloud\] (\d+): ", line):
+            track = m[1]
+        elif "Original download format is only available" in line and c["original"] and track:
+            save_streamed({**load(STREAMED, {}), track: c["format"]})
         if line.startswith("[soundcloud] Extracting URL: "):
             if url:
                 record(url, reason)
@@ -217,16 +305,19 @@ def download(urls, c, folder, extra=()):
 
 
 def notify(url, message):
+    """True when the alert was delivered."""
     if not url:
-        return
+        return False
     discord = "discord.com/api/webhooks/" in url
     body = json.dumps({"content": message[:1900]}) if discord else message
     headers = {"Content-Type": "application/json" if discord else "text/plain; charset=utf-8",
                "User-Agent": "sound-non-cloud"}
     try:
         urllib.request.urlopen(urllib.request.Request(url, body.encode(), headers), timeout=15)
+        return True
     except Exception as e:
         log(f"Notification failed: {type(e).__name__}")
+        return False
 
 
 def safe_name(title):
@@ -512,6 +603,87 @@ def rescue(video):
         lock.release()
 
 
+def seconds(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout)
+    except ValueError:
+        return 0
+
+
+def fetch_original(song, fmt):
+    """Swap one saved song for the artist's file: "got", "none" (not on offer), "failed" or "signed out"."""
+    tmp = DATA / "originals-tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    args = format_args({"format": fmt, "original": True})
+    args[args.index("-f") + 1] = "download"
+    r = subprocess.run(["yt-dlp", *AUTH, *args, *EMBED, "-o", str(tmp / "new.%(ext)s"), song["webpage_url"]],
+                       capture_output=True, text=True)
+    note_signin(song["webpage_url"], r)
+    if not token_works():
+        return "signed out"
+    new = {f.name.removeprefix("new"): f for f in tmp.glob("new.*")}
+    audio = [x for x in new if x in AUDIO]
+    if r.returncode or len(audio) != 1:
+        log(f"{song['title']}: {error_text(r.stderr)}")
+        # a network error also ends in "not available", so only believe it without one
+        return "none" if "Requested format is not available" in r.stderr and "HTTP Error" not in r.stderr else "failed"
+    if seconds(new[audio[0]]) < 0.9 * (song["duration"] or 1):
+        log(f"{song['title']}: the original is shorter than the saved copy, keeping the copy")
+        return "none"
+    old = MUSIC / song["file"]
+    stem = old.name.removesuffix(old.suffix)
+    details = old.with_name(stem + ".info.json")
+    added = details.stat().st_mtime  # keeps the song's download date
+    # details go last, and the old copy is removed only once everything new is in place
+    for ext in sorted(new, key=lambda x: (x == ".info.json", x not in AUDIO)):
+        part = old.with_name(stem + ext + ".part")
+        shutil.move(new[ext], part)
+        part.replace(old.with_name(stem + ext))
+    os.utime(details, (added, added))
+    for ext in AUDIO:
+        if ext != audio[0]:
+            old.with_name(stem + ext).unlink(missing_ok=True)
+    return "got"
+
+
+def originals():
+    """Look again for originals of the songs that were saved while signed out."""
+    if not lock.acquire(blocking=False):
+        return
+    restart.clear()
+    waiting = load(STREAMED, {})
+    count = {"got": 0, "none": 0, "failed": 0}
+    state.update(running=True, log=[], done=0, total=len(waiting), result="", queue=[], link="", size=0)
+    try:
+        songs = {t["id"]: t for t in library()}
+        for key, fmt in list(waiting.items()):
+            if restart.is_set():
+                break
+            state["done"] += 1
+            answer = fetch_original(songs[key], fmt) if key in songs else "none"
+            if answer == "signed out":
+                log("SoundCloud rejected the token, stopping.")
+                break
+            count[answer] += 1
+            if answer != "failed":
+                del waiting[key]
+                save_streamed(waiting)
+        state["result"] = (f"Got {count['got']} originals."
+                           + (f" {count['none']} not on offer." if count["none"] else "")
+                           + (f" {len(waiting)} left to try again." if waiting else ""))
+    except Exception as e:
+        state["result"] = "Getting originals failed. See the log."
+        log(f"Error: {e}")
+    finally:
+        shutil.rmtree(DATA / "originals-tmp", ignore_errors=True)
+        if count["got"]:
+            write_playlists()
+        state.update(running=False, last=time.time())
+        lock.release()
+
+
 KEYS = ("id", "extractor_key", "uploader", "title", "genre", "upload_date", "timestamp", "duration", "view_count",
         "like_count", "license", "description", "tags", "webpage_url")
 
@@ -565,7 +737,9 @@ def next_check(item):
 @app.get("/api/state")
 def get_state():
     c = config()
-    return {**state, **c, "next": min(map(next_check, c["links"]), default=0), "token": bool(TOKEN)}
+    return {**state, **c, "next": min(map(next_check, c["links"]), default=0), "token": token_works(),
+            "token_status": token_status(), "token_expires": token_expiry(),
+            "streamed": missed()}
 
 
 @app.after_request
@@ -734,7 +908,7 @@ def clean_link(item):
         url = ""
     try:
         # decided here: a share link only shows it is a playlist once opened
-        artist = item.get("artist") and "/sets/" not in url
+        artist = item.get("artist", url.endswith("/tracks")) and "/sets/" not in url  # no flag: keep it as it is
         url = likes_url(url).removesuffix("likes") + "tracks" if artist else link(url)
     except ValueError:
         raise ValueError(f"{url[:80]} isn't a profile or playlist link. Single songs can't be added.")
@@ -779,6 +953,7 @@ def settings():
             write_playlists()
         finally:
             lock.release()
+    wake.set()  # a newly added alert link gets any pending token alert
     # only new or edited links are due again
     state["checked"] = {u: t for u, t in state["checked"].items() if u in same}
     if len(same) < len(before):  # edited or removed: stop the running check, the scheduler starts it over
@@ -823,6 +998,17 @@ def rescue_start():
     return {}
 
 
+@app.post("/api/originals")
+def originals_start():
+    request.get_json()
+    if not token_works():
+        return {"error": "Your SoundCloud sign-in isn't working. Put in a new token first."}, 400
+    if state["running"]:
+        return {"error": "Wait for the current download to finish."}, 409
+    threading.Thread(target=originals, daemon=True).start()
+    return {}
+
+
 def schedule():
     while True:
         due = [x["url"] for x in config()["links"] if time.time() >= next_check(x)]
@@ -836,4 +1022,5 @@ if __name__ == "__main__":
     # a restart shouldn't recheck every link at once
     state["checked"] = {u: e["runs"][-1]["at"] for u, e in load(STATUS, {}).items() if e.get("runs")}
     threading.Thread(target=schedule, daemon=True).start()
+    threading.Thread(target=watch_token, daemon=True).start()  # not in schedule(): a long check blocks that
     app.run(host="0.0.0.0", port=8000, threaded=True)
