@@ -333,10 +333,18 @@ def safe_name(title):
 LOOKALIKE = {**{0xFF01 + i: 0x21 + i for i in range(94)}, ord("\u29f8"): "-", ord("\u29f9"): "-"}
 
 
+def whole(name):
+    """No letter a Mac stores as two parts: Finder asks WebDAV for the split form and the copy stops there.
+    Accents go, Korean is spelled out in Latin letters."""
+    name = "".join(unicodedata.name(ch).split()[-1].lower() if "\uac00" <= ch <= "\ud7a3" else ch
+                   for ch in unicodedata.normalize("NFC", name))
+    return unicodedata.normalize("NFC", re.sub("[\u0300-\u036f\u3099\u309a]", "", unicodedata.normalize("NFD", name)))
+
+
 def plain(name):
-    """A name that copies anywhere. Letters of every language stay; no NFKC, it splits Thai vowels."""
+    """A name that copies anywhere. Other letters stay; no NFKC, it splits Thai vowels."""
     out, marks = [], 0
-    for ch in unicodedata.normalize("NFC", name).translate(LOOKALIKE):
+    for ch in whole(name).translate(LOOKALIKE):
         kind = unicodedata.category(ch)
         marks = marks + 1 if kind[0] == "M" else 0
         # control and invisible characters, emoji and symbols, and "glitch text" mark piles

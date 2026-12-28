@@ -168,6 +168,7 @@ assert c.post("/api/sync", json={}).status_code == 200
 assert app.state["checked"] == {url: 0, "https://soundcloud.com/bob/likes": 0}
 assert app.plain("PREMIERE\uff1a Mefjus \U0001f525 [1].m4a") == "PREMIERE- Mefjus [1].m4a"
 assert app.plain("\u200e - \u0e17\u0e33\u0e43\u0e2b\u0e49 [2].info.json") == "- \u0e17\u0e33\u0e43\u0e2b\u0e49 [2].info.json"
+assert app.plain("Bas\u00e9 Nin\u0303o (\ub274\uc9c4\uc2a4) \u30e6\u30cb\u30d0 [3].m4a") == "Base Nino (nyujinseu) \u30e6\u30cb\u30cf [3].m4a"
 for folder in ("Mix\uff1f", "mix-"):
     (app.MUSIC / folder).mkdir()
     (app.MUSIC / folder / f"{folder} [9].m4a").write_bytes(b"x")
