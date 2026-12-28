@@ -169,6 +169,16 @@ assert app.state["checked"] == {url: 0, "https://soundcloud.com/bob/likes": 0}
 assert app.plain("PREMIERE\uff1a Mefjus \U0001f525 [1].m4a") == "PREMIERE- Mefjus [1].m4a"
 assert app.plain("\u200e - \u0e17\u0e33\u0e43\u0e2b\u0e49 [2].info.json") == "- \u0e17\u0e33\u0e43\u0e2b\u0e49 [2].info.json"
 assert app.plain("Bas\u00e9 Nin\u0303o (\ub274\uc9c4\uc2a4) \u30e6\u30cb\u30d0 [3].m4a") == "Base Nino (nyujinseu) \u30e6\u30cb\u30cf [3].m4a"
+import re, sys, unicodedata
+for ch in map(chr, range(sys.maxunicode + 1)):  # no character may give a name a Mac or PC refuses
+    if unicodedata.category(ch) in ("Cn", "Co", "Cs"):  # a million of these, all dropped
+        continue
+    for new in (app.plain(ch), app.plain(f"a{ch}\u0301b{ch}\u0653 [1].m4a")):
+        assert unicodedata.normalize("NFD", new) == unicodedata.normalize("NFC", new) == new, hex(ord(ch))
+        assert not re.search(r'[\\/:*?"<>|\x00-\x1f\x7f]|^[ .]|[ .]$', new) and new.isprintable(), hex(ord(ch))
+long = [app.plain("\ubf48" * 26 + " - " + "\ubf48" * 40 + f" [2439734526]{x}") for x in (".m4a", ".info.json")]
+assert all(len(x.encode()) <= 255 for x in long) and long[0][:-4] == long[1][:-10] and long[0].endswith(" [2439734526].m4a")
+assert app.plain("aux") == "_aux" and app.plain("\u0622\u0628 [1].m4a") == "\u0627\u0628 [1].m4a"
 for folder in ("Mix\uff1f", "mix-"):
     (app.MUSIC / folder).mkdir()
     (app.MUSIC / folder / f"{folder} [9].m4a").write_bytes(b"x")

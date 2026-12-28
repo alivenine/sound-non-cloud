@@ -336,22 +336,37 @@ LOOKALIKE = {**{0xFF01 + i: 0x21 + i for i in range(94)}, ord("\u29f8"): "-", or
 def whole(name):
     """No letter a Mac stores as two parts: Finder asks WebDAV for the split form and the copy stops there.
     Accents go, Korean is spelled out in Latin letters."""
+    split = lambda s: unicodedata.normalize("NFD", s)
     name = "".join(unicodedata.name(ch).split()[-1].lower() if "\uac00" <= ch <= "\ud7a3" else ch
                    for ch in unicodedata.normalize("NFC", name))
-    return unicodedata.normalize("NFC", re.sub("[\u0300-\u036f\u3099\u309a]", "", unicodedata.normalize("NFD", name)))
+    name = unicodedata.normalize("NFC", re.sub("[\u0300-\u036f\u3099\u309a]", "", split(name)))
+    while split(name) != name:  # Arabic, Hindi, Bengali...: keep the main part of the letter
+        name = unicodedata.normalize("NFC", "".join(split(ch)[0] for ch in name))
+    return name
+
+
+# letters and marks that show nothing: Hangul fillers, Khmer and Mongolian helpers, variation selectors
+BLANK = re.compile("[\u115f\u1160\u3164\uffa0\u17b4\u17b5\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
 
 
 def plain(name):
     """A name that copies anywhere. Other letters stay; no NFKC, it splits Thai vowels."""
     out, marks = [], 0
-    for ch in whole(name).translate(LOOKALIKE):
+    for ch in BLANK.sub("", whole(name)).translate(LOOKALIKE):
         kind = unicodedata.category(ch)
         marks = marks + 1 if kind[0] == "M" else 0
         # control and invisible characters, emoji and symbols, and "glitch text" mark piles
-        if kind in ("Cc", "Cf", "Co", "Cn", "Cs", "So") or "\ufe00" <= ch <= "\ufe0f" or marks > 3:
+        if kind in ("Cc", "Cf", "Co", "Cn", "Cs", "So") or marks > 3:
             continue
         out.append("-" if ch in '\\/:*?"<>|' else ch)
-    return " ".join("".join(out).split()).strip(" .")
+    new = " ".join("".join(out).split()).strip(" .")
+    if re.fullmatch(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", new, re.I):  # Windows keeps these for itself
+        new = "_" + new
+    # Korean grows when spelled out and a name may be 255 bytes: shorten the title, keep " [id].ext"
+    cut = re.search(r"( \[[^\[\]]+\](\.info)?\.\w+)?$", new).start()
+    if len(new[:cut].encode()) > 205:
+        new = new[:cut].encode()[:205].decode(errors="ignore").rstrip(" .") + new[cut:]
+    return new if new == name else plain(new)  # dropping a character can join its neighbours
 
 
 def dirname(folder):
